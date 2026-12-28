@@ -1,0 +1,29 @@
+{
+  "name": "github-trending-tui",
+  "version": "1.1.0",
+  "description": "A zero-dependency GitHub Trending explorer TUI that opens repositories in Zen Browser's Little Zen mini browser and downloads them into a tagged local catalogue.",
+  "type": "module",
+  "bin": {
+    "ghtrend": "bin/ghtrend.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node bin/ghtrend.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "github",
+    "trending",
+    "tui",
+    "cli",
+    "zen-browser"
+  ],
+  "license": "MIT"
+}

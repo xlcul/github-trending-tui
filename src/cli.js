@@ -1,0 +1,226 @@
+import { runTui } from './app.js';
+import { fetchTrending, PERIODS } from './trending.js';
+import { resolveLibraryDir } from './library.js';
+
+export const VERSION = '1.1.0';
+
+export const HELP = `ghtrend — GitHub Trending explorer TUI
+
+Usage
+  ghtrend [options]
+
+Options
+  -p, --period <daily|weekly|monthly>   Starting time period (default: daily)
+  -b, --browser <zen|default>           Where Enter opens links (default: zen)
+      --zen <path>                      Path to zen.exe (or set GHTREND_ZEN_PATH)
+      --library <dir>                   Where downloads are cloned
+                                        (default: ~/Projects/github)
+      --json                            Print the trending list as JSON and exit
+  -h, --help                            Show this help
+  -v, --version                         Show version
+
+Tabs
+  Tab / Shift+Tab   Cycle Trending -> Catalogue -> Downloads
+  D (Shift+D)       Open the downloads queue from any tab
+
+Trending
+  ↑/k, ↓/j          Move between repositories
+  ←/h, →/l          Previous / next page (also PgUp/PgDn, p/n)
+  Home/End, g/G     First / last repository
+  1, 2, 3, t        Daily / Weekly / Monthly (t cycles)
+  Enter             Open the URL in Zen's Little Zen mini browser
+  d                 Download the selected repository (opens a confirmation)
+  r                 Refresh (bypasses the 5-minute in-memory cache)
+
+Catalogue (downloaded packages, stored in ~/Projects/github)
+  ↑/k, ↓/j          Move between packages
+  Enter / o         Open the package folder in Explorer
+  u                 Update the package (git pull --ff-only)
+  x / Delete        Remove the package and its folder (opens a confirmation)
+  t                 Edit tags
+  b                 Open the repository page in Little Zen
+  r                 Reload the catalogue from disk
+
+Downloads (queue opened with Shift+D)
+  ↑/k, ↓/j          Move between jobs
+  x / Delete        Cancel the selected queued or running job
+  Enter / o         Open the folder of a finished download
+
+Confirmation dialogs
+  ←/→ or h/l        Move the highlight between Yes and No
+  Enter             Activate the highlighted button
+  y / Y, n / N      Answer directly (confirm / cancel)
+  Esc               Cancel
+  Download dialogs start on Yes; Remove dialogs start on No.
+
+General
+  q, Ctrl+C         Quit (Ctrl+C also works inside dialogs)
+  Esc               Cancel a dialog; from another tab return to Trending
+
+Environment
+  GHTREND_ZEN_PATH       Override the Zen Browser executable path
+  GHTREND_LIBRARY_DIR    Override the download folder (default ~/Projects/github)
+  NO_COLOR               Disable colors
+
+Enter uses "zen.exe -url <url>"; Zen routes external links to its Little Zen
+window by default. Use --browser default to open links in your normal browser.
+Downloads need Git on PATH. Data comes from https://github.com/trending and is
+cached in memory for 5 minutes.
+`;
+
+/**
+ * Parse CLI arguments.
+ *
+ * @param {string[]} argv
+ */
+export function parseArgs(argv) {
+  const options = {
+    help: false,
+    version: false,
+    period: 'daily',
+    browser: 'zen',
+    zenPath: null,
+    library: null,
+    json: false,
+    error: null,
+  };
+
+  const takeValue = (index, flag) => {
+    const value = argv[index + 1];
+    if (value === undefined || value.startsWith('-')) {
+      options.error = `${flag} needs a value`;
+      return null;
+    }
+    return value;
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (options.error) break;
+
+    if (arg === '-h' || arg === '--help') {
+      options.help = true;
+    } else if (arg === '-v' || arg === '--version') {
+      options.version = true;
+    } else if (arg === '--json') {
+      options.json = true;
+    } else if (arg === '-p' || arg === '--period') {
+      const value = takeValue(i, arg);
+      if (value !== null) {
+        i += 1;
+        applyPeriod(options, value);
+      }
+    } else if (arg.startsWith('--period=')) {
+      applyPeriod(options, arg.slice('--period='.length));
+    } else if (arg === '-b' || arg === '--browser') {
+      const value = takeValue(i, arg);
+      if (value !== null) {
+        i += 1;
+        applyBrowser(options, value);
+      }
+    } else if (arg.startsWith('--browser=')) {
+      applyBrowser(options, arg.slice('--browser='.length));
+    } else if (arg === '--zen') {
+      const value = takeValue(i, arg);
+      if (value !== null) {
+        i += 1;
+        options.zenPath = value;
+      }
+    } else if (arg.startsWith('--zen=')) {
+      options.zenPath = arg.slice('--zen='.length);
+    } else if (arg === '--library') {
+      const value = takeValue(i, arg);
+      if (value !== null) {
+        i += 1;
+        options.library = value;
+      }
+    } else if (arg.startsWith('--library=')) {
+      const value = arg.slice('--library='.length);
+      if (!value) options.error = '--library needs a value';
+      else options.library = value;
+    } else if (arg === '--') {
+      if (i + 1 < argv.length) options.error = `unexpected argument "${argv[i + 1]}"`;
+      break;
+    } else if (arg.startsWith('-')) {
+      options.error = `unknown option "${arg}"`;
+    } else {
+      options.error = `unexpected argument "${arg}"`;
+    }
+  }
+
+  return options;
+}
+
+function applyPeriod(options, value) {
+  if (!PERIODS.includes(value)) {
+    options.error = `invalid period "${value}" (expected daily, weekly or monthly)`;
+    return;
+  }
+  options.period = value;
+}
+
+function applyBrowser(options, value) {
+  if (value !== 'zen' && value !== 'default') {
+    options.error = `invalid browser "${value}" (expected zen or default)`;
+    return;
+  }
+  options.browser = value;
+}
+
+/**
+ * CLI entry point.
+ *
+ * @param {string[]} [argv]
+ * @param {{stdin?: NodeJS.ReadStream, stdout?: NodeJS.WriteStream, stderr?: NodeJS.WriteStream, env?: NodeJS.ProcessEnv}} [io]
+ * @returns {Promise<number>} process exit code
+ */
+export async function main(argv = process.argv.slice(2), io = {}) {
+  const stdin = io.stdin ?? process.stdin;
+  const stdout = io.stdout ?? process.stdout;
+  const stderr = io.stderr ?? process.stderr;
+  const env = io.env ?? process.env;
+
+  const options = parseArgs(argv);
+
+  if (options.help) {
+    stdout.write(HELP);
+    return 0;
+  }
+  if (options.version) {
+    stdout.write(`${VERSION}\n`);
+    return 0;
+  }
+  if (options.error) {
+    stderr.write(`ghtrend: ${options.error}\nTry 'ghtrend --help' for usage.\n`);
+    return 2;
+  }
+
+  if (options.json) {
+    try {
+      const { items } = await fetchTrending({ since: options.period });
+      stdout.write(`${JSON.stringify(items, null, 2)}\n`);
+      return 0;
+    } catch (err) {
+      stderr.write(`ghtrend: ${err?.message || String(err)}\n`);
+      return 1;
+    }
+  }
+
+  if (!stdout.isTTY || !stdin.isTTY) {
+    stderr.write(
+      'ghtrend: the interactive UI needs a terminal (TTY). Use --json for non-interactive output.\n',
+    );
+    return 1;
+  }
+
+  await runTui({
+    period: options.period,
+    browser: options.browser,
+    zenPath: options.zenPath ?? undefined,
+    libraryDir: options.library ?? resolveLibraryDir({ env }),
+    env,
+    stdin,
+    stdout,
+  });
+  return 0;
+}
