@@ -26,28 +26,30 @@ Tabs
   q, Ctrl+C         Quit (Ctrl+C also works inside dialogs)
 
 Trending
-  ↑/k, ↓/j          Move between repositories
+  ↑/k, ↓/j          Move between repositories (↓ on last item loads more)
   ←/h, →/l          Previous / next page (also PgUp/PgDn, p/n); moving past
                     the loaded list retrieves more pages on demand
   Home/End, g/G     First / last repository
-  1, 2, 3, t        Daily / Weekly / Monthly (t cycles)
+  1, 2, 3, t        Daily / Weekly / Monthly (or Rising / Active / All-Time in Topic)
   Enter             Open the URL in Zen's Little Zen mini browser
+  s                 Star / unstar repository (bookmarks to Catalogue without cloning)
   d                 Download the selected repository (opens a confirmation)
-  s                 Search GitHub by topic tag (e.g. ai, cli, react)
+  / or Shift+S      Search GitHub by topic tag (e.g. ai, cli, react)
   r                 Refresh the current list (bypasses the 5-minute cache)
   Esc               Leave a topic search and return to normal Trending
 
-Catalogue (downloaded packages, stored in ~/Projects/github)
+Catalogue (Downloaded & ★ Starred lists, stored in ~/Projects/github)
+  1 / 2             Switch between Downloaded and ★ Starred lists
   ↑/k, ↓/j          Move between packages
-  Enter / o         Open the package folder in Explorer
-  u                 Update the package (git pull --ff-only)
-  x / Delete        Remove the package and its folder (opens a confirmation)
+  Enter / o         Open folder in Explorer (or Little Zen for starred-only repos)
+  u / Shift+U       Update selected package / update all downloaded packages
+  x / Delete        Remove downloaded package (asks first) or unstar
   t                 Edit tags
   b                 Open the repository page in Little Zen
   /                 Filter by name, owner, language, #tag or description
   s                 Cycle sort: Recent, Updated, Name, Stars, Language
   a                 Add a repository by owner/repo or a GitHub URL
-  d / R             Re-download a package whose folder is missing
+  d / R             Clone a starred-only or missing package
   r                 Reload the catalogue from disk
   Esc               Clear an active filter first, then return to Trending
 

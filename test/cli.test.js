@@ -105,7 +105,9 @@ test('main prints help and version without touching the network', async () => {
   assert.match(HELP, /Filter by name, owner, language, #tag or description/);
   assert.match(HELP, /Cycle sort/);
   assert.match(HELP, /Add a repository by owner\/repo or a GitHub URL/);
-  assert.match(HELP, /Re-download a package whose folder is missing/);
+  assert.match(HELP, /Clone a starred-only or missing package/);
+  assert.match(HELP, /Star \/ unstar repository/);
+  assert.match(HELP, /update all downloaded packages/);
   assert.match(HELP, /help overlay/i);
   assert.match(HELP, /retrieves more pages on demand/);
 

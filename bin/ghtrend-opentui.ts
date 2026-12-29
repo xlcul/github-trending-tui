@@ -18,10 +18,10 @@ import type { ImageProtocolSetting } from '../src/tui/theme.ts';
 
 const VALID_PROTOCOLS = new Set<ImageProtocolSetting>(['auto', 'kitty', 'sixel', 'blocks', 'off']);
 
-const PROTOTYPE_HELP = `ghtrend-tui — GitHub Trending explorer (OpenTUI prototype)
+const CLI_HELP = `ghtrend — GitHub Trending explorer TUI (OpenTUI)
 
 Usage
-  bun run tui -- [options]
+  ghtrend [options]
 
 Options
   -p, --period <daily|weekly|monthly>            Starting time period (default: daily)
@@ -34,11 +34,18 @@ Options
   -h, --help                                     Show this help
   -v, --version                                  Show version
 
-New in the OpenTUI prototype
-  • Auto split-pane README preview on wide terminals (>= 110 cols) with GFM tables & syntax highlighting
-  • Inline raster screenshots (Kitty / Sixel / Unicode blocks) with compact SVG badge pills
-  • Native mouse wheel scrolling, clickable tabs/cards, double-click to open, OSC-52 copy (c)
-  • Press p to cycle layout (Split -> Full README -> List), Space to switch pane focus, i for images
+Key Shortcuts
+  ↑/↓, j/k, Wheel   Navigate repositories (↓ or wheel at bottom loads more)
+  Enter             Open in Little Zen (or folder for downloaded repos)
+  s                 Star / unstar repo (saves to Catalogue → ★ Starred without cloning)
+  d                 Clone repo into ~/Projects/github
+  / or Shift+S      Search GitHub by topic tag (1/2/3 or t switches Rising / Active / All-Time)
+  1/2/3, t          Switch Daily / Weekly / Monthly (or Downloaded / ★ Starred in Catalogue)
+  u / Shift+U       Update selected repo / update all downloaded repos (Catalogue)
+  p / Space         Cycle split/full/list preview layout / toggle focus between list & README
+  i / c / Shift+C   Cycle image mode / copy repo URL / copy git clone command
+  Tab / Shift+D     Cycle Trending, Catalogue, Downloads / jump to Downloads queue
+  ? / Esc / q       Help / close overlay / quit
 `;
 
 async function main() {
@@ -78,11 +85,11 @@ async function main() {
     process.exit(1);
   }
   if (options.help) {
-    console.log(PROTOTYPE_HELP);
+    console.log(CLI_HELP);
     process.exit(0);
   }
   if (options.version) {
-    console.log(`ghtrend-tui ${VERSION} (OpenTUI prototype)`);
+    console.log(`ghtrend ${VERSION}`);
     process.exit(0);
   }
   if (options.json) {
