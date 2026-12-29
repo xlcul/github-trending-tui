@@ -225,8 +225,22 @@ test('j/k and arrow keys move the selection and clamp at both ends', () => {
   assert.equal(press(state, '', { name: 'up' }).state.selected, 1);
   assert.equal(press(state, 'K').state.selected, 1);
   assert.equal(press(readyState(5, { selected: 0 }), 'k').state.selected, 0);
-  assert.equal(press(readyState(5, { selected: 4 }), 'j').state.selected, 4);
+  const exhausted = readyState(5, { selected: 4 });
+  exhausted.cache.daily.exhausted = true;
+  assert.equal(press(exhausted, 'j').state.selected, 4);
   assert.equal(press(state, 'x').action, null);
+});
+
+test('pressing down or j on the last loaded trending item automatically fetches more', () => {
+  const state = readyState(5, { selected: 4 });
+  const down = press(state, '', { name: 'down' });
+  assert.equal(down.action?.type, 'fetch-more');
+  assert.equal(down.action?.period, 'daily');
+  assert.equal(down.state.selected, 5);
+  assert.equal(down.state.cache.daily.loadingMore, true);
+
+  // Repeated down while already loading is ignored.
+  assert.equal(press(down.state, 'j').action, null);
 });
 
 test('moving past the last item of a page continues onto the next page', () => {

@@ -260,6 +260,243 @@ function cleanBadgeLabel(alt, src) {
   }
 }
 
+const NAMED_ENTITIES = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  mdash: '—',
+  ndash: '–',
+  hellip: '…',
+  copy: '©',
+  reg: '®',
+  trade: '™',
+  middot: '·',
+  bull: '•',
+  rarr: '→',
+  larr: '←',
+};
+
+export function decodeHtmlEntities(text) {
+  return String(text ?? '').replace(
+    /&(#x[0-9a-f]+|#\d+|[a-z]+);/gi,
+    (full, entity) => {
+      const lower = entity.toLowerCase();
+      if (lower.startsWith('#x')) {
+        const cp = parseInt(lower.slice(2), 16);
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : full;
+      }
+      if (lower.startsWith('#')) {
+        const cp = parseInt(lower.slice(1), 10);
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : full;
+      }
+      return NAMED_ENTITIES[lower] ?? full;
+    },
+  );
+}
+
+function resolveReadmeLinkUrl(rawHref, { owner = '', repo = '', branch = 'HEAD' } = {}) {
+  const trimmed = decodeHtmlEntities(String(rawHref ?? '').trim());
+  if (!trimmed) return '';
+  if (/^(?:https?:|mailto:)/i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  if (trimmed.startsWith('#')) return trimmed;
+  if (owner && repo) {
+    const clean = trimmed.replace(/^\.\/+/, '').replace(/^\/+/, '');
+    if (clean) return `https://github.com/${owner}/${repo}/blob/${branch || 'HEAD'}/${clean}`;
+  }
+  return trimmed;
+}
+
+function normalizeNonFenceHtml(segment, ctx) {
+  // Protect inline code spans (`...`) so HTML examples inside backticks stay verbatim.
+  const codeSpans = [];
+  let text = segment.replace(/(`+)([\s\S]*?)\1/g, (match) => {
+    const idx = codeSpans.push(match) - 1;
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  // 1. Strip HTML comments.
+  text = text.replace(/<!--[\s\S]*?-->/g, '');
+
+  // 2. Convert <pre><code>...</code></pre> blocks to fenced Markdown code blocks.
+  text = text.replace(
+    /<pre\b[^>]*>\s*<code\b([^>]*)>([\s\S]*?)<\/code>\s*<\/pre>/gi,
+    (_, attrs, code) => {
+      const langMatch = String(attrs || '').match(/\blang(?:uage)?-([a-z0-9_+-]+)/i);
+      const lang = langMatch ? langMatch[1] : '';
+      return `\n\`\`\`${lang}\n${decodeHtmlEntities(code).replace(/^\n+|\n+$/g, '')}\n\`\`\`\n`;
+    },
+  );
+  text = text.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_, code) => {
+    return `\n\`\`\`\n${decodeHtmlEntities(code).replace(/^\n+|\n+$/g, '')}\n\`\`\`\n`;
+  });
+
+  // 3. Collapse <picture>...</picture> (prefer dark-mode <source> if present, else fallback <img>).
+  text = text.replace(/<picture\b[^>]*>([\s\S]*?)<\/picture>/gi, (_, inner) => {
+    const imgMatch = inner.match(/<img\b[^>]*>/i);
+    if (!imgMatch) return '';
+    const alt = decodeHtmlEntities(
+      extractHtmlAttribute(imgMatch[0], 'alt') || extractHtmlAttribute(imgMatch[0], 'title'),
+    );
+    let src = decodeHtmlEntities(extractHtmlAttribute(imgMatch[0], 'src'));
+    const darkSource = inner.match(
+      /<source\b[^>]*prefers-color-scheme\s*:\s*dark[^>]*>/i,
+    );
+    if (darkSource) {
+      const srcset = decodeHtmlEntities(extractHtmlAttribute(darkSource[0], 'srcset'));
+      const firstUrl = srcset.split(/[\s,]+/).find(Boolean);
+      if (firstUrl) src = firstUrl;
+    }
+    return src ? `\n![${alt}](${src})\n` : '';
+  });
+
+  // 4. Convert linked images <a href="..."><img ...></a> (single or multiline) to [![alt](src)](href).
+  text = text.replace(
+    /<a\b([^>]*)>\s*(<img\b[^>]*>)\s*<\/a>/gi,
+    (_, aAttrs, imgTag) => {
+      const href = resolveReadmeLinkUrl(extractHtmlAttribute(aAttrs, 'href'), ctx);
+      const src = decodeHtmlEntities(extractHtmlAttribute(imgTag, 'src'));
+      const alt = decodeHtmlEntities(
+        extractHtmlAttribute(imgTag, 'alt') || extractHtmlAttribute(imgTag, 'title'),
+      );
+      if (!src) return '';
+      return href && !href.startsWith('#') ? `[![${alt}](${src})](${href})` : `![${alt}](${src})`;
+    },
+  );
+
+  // 5. Convert remaining standalone/inline <img ...> tags to ![alt](src).
+  text = text.replace(/<img\b[^>]*>/gi, (imgTag) => {
+    const src = decodeHtmlEntities(extractHtmlAttribute(imgTag, 'src'));
+    if (!src) return '';
+    const alt = decodeHtmlEntities(
+      extractHtmlAttribute(imgTag, 'alt') || extractHtmlAttribute(imgTag, 'title'),
+    );
+    return `![${alt}](${src})`;
+  });
+
+  // 6. Convert inline formatting tags before <a>/headings so nested tags become Markdown.
+  text = text.replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, (_, inner) => {
+    const clean = inner.trim();
+    return clean ? `**${clean}**` : '';
+  });
+  text = text.replace(/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, (_, inner) => {
+    const clean = inner.trim();
+    return clean ? `*${clean}*` : '';
+  });
+  text = text.replace(/<(?:del|s|strike)\b[^>]*>([\s\S]*?)<\/(?:del|s|strike)>/gi, (_, inner) => {
+    const clean = inner.trim();
+    return clean ? `~~${clean}~~` : '';
+  });
+  text = text.replace(/<(?:code|kbd)\b[^>]*>([\s\S]*?)<\/(?:code|kbd)>/gi, (_, inner) => {
+    const clean = decodeHtmlEntities(inner).trim();
+    return clean ? `\`${clean}\`` : '';
+  });
+
+  // 7. Convert <a href="...">text</a> (including multiline & nested inline formatting).
+  text = text.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_, attrs, inner) => {
+    const href = resolveReadmeLinkUrl(extractHtmlAttribute(attrs, 'href'), ctx);
+    const label = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ''))
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!href) return label; // Empty anchor like <a name="top"></a>
+    if (!label) return href.startsWith('#') ? '' : `<${href}>`;
+    if (href.startsWith('#')) return label;
+    return `[${label}](${href})`;
+  });
+
+  // 8. Convert HTML headings <h1>..<h6>.
+  text = text.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, level, inner) => {
+    const hashes = '#'.repeat(Number(level));
+    const clean = inner.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    return clean ? `\n\n${hashes} ${clean}\n\n` : '';
+  });
+
+  // 9. Convert <summary>, <li>, <blockquote>, <br>, <hr>.
+  text = text.replace(/<summary\b[^>]*>([\s\S]*?)<\/summary>/gi, (_, inner) => {
+    const clean = inner.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    return clean ? `\n\n**▸ ${clean}**\n\n` : '';
+  });
+  text = text.replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_, inner) => {
+    const clean = inner.replace(/\s+/g, ' ').trim();
+    return clean ? `\n- ${clean}` : '';
+  });
+  text = text.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner) => {
+    const quoted = inner
+      .trim()
+      .split('\n')
+      .map((line) => `> ${line.trim()}`)
+      .join('\n');
+    return `\n\n${quoted}\n\n`;
+  });
+  text = text.replace(/<br\s*\/?>/gi, '\n');
+  text = text.replace(/<hr\s*\/?>/gi, '\n\n---\n\n');
+
+  // 10. Unwrap remaining structural/presentational HTML tags (preserving their inner text).
+  text = text.replace(
+    /<\/?(?:p|div|center|span|details|ul|ol|section|article|header|footer|nav|main|aside|figure|figcaption|sub|sup|small|mark|font|ins|u|dl|dt|dd|tbody|thead|tfoot|tr|td|th|table)\b[^>]*>/gi,
+    (tag) => (/^<\/?(?:p|div|center|details|ul|ol|section|figure|figcaption|tr|table)\b/i.test(tag) ? '\n' : ''),
+  );
+
+  // 11. Decode HTML entities in prose.
+  text = decodeHtmlEntities(text);
+
+  // 12. Restore protected inline code spans and collapse excess blank lines.
+  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] ?? '');
+  text = text.replace(/\n{3,}/g, '\n\n');
+
+  return text;
+}
+
+/**
+ * Normalize raw HTML tags in GitHub READMEs into clean CommonMark/GFM while
+ * keeping fenced code blocks and inline code spans untouched.
+ */
+export function normalizeReadmeHtml(markdown, ctx = {}) {
+  const lines = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let nonFence = [];
+  let inFence = false;
+  let fenceMarker = '';
+
+  const flushNonFence = () => {
+    if (nonFence.length === 0) return;
+    out.push(normalizeNonFenceHtml(nonFence.join('\n'), ctx));
+    nonFence = [];
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      if (!inFence) {
+        flushNonFence();
+        inFence = true;
+        fenceMarker = fenceMatch[1][0];
+        out.push(line);
+      } else if (trimmed.startsWith(fenceMarker.repeat(3))) {
+        inFence = false;
+        fenceMarker = '';
+        out.push(line);
+      } else {
+        out.push(line);
+      }
+      continue;
+    }
+
+    if (inFence) {
+      out.push(line);
+    } else {
+      nonFence.push(line);
+    }
+  }
+
+  flushNonFence();
+  return out.join('\n');
+}
+
 /**
  * Parse Markdown into ordered display blocks for OpenTUI.
  *
@@ -281,7 +518,7 @@ export function parseReadmeBlocks(
     maxImages = DEFAULT_MAX_IMAGES,
   } = {},
 ) {
-  const source = String(markdown ?? '').replace(/\r\n/g, '\n');
+  const source = normalizeReadmeHtml(markdown, { owner, repo, branch });
   const rawLines = source.split('\n');
 
   const blocks = [];

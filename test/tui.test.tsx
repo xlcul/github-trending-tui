@@ -178,4 +178,60 @@ describe('OpenTUI prototype', () => {
       rmSync(tmpLib, { recursive: true, force: true });
     }
   });
+
+  it('automatically loads more trending repos when down is pressed on the last loaded entry', async () => {
+    const tmpLib = mkdtempSync(path.join(os.tmpdir(), 'ghtrend-tui-more-'));
+    let fetchMoreCalls = 0;
+    const session = await testRender(
+      <App
+        libraryDir={tmpLib}
+        imageProtocol="off"
+        fetchImpl={async () => ({ items: SAMPLE_REPOS, fetchedAt: Date.now() })}
+        fetchMoreImpl={async () => {
+          fetchMoreCalls += 1;
+          return {
+            items: [
+              {
+                owner: 'acme',
+                name: 'spark',
+                fullName: 'acme/spark',
+                url: 'https://github.com/acme/spark',
+                description: 'Loaded on demand when scrolling past the end.',
+                language: 'Go',
+                stars: 4200,
+                periodStars: 180,
+                periodWord: 'today',
+              },
+            ],
+            languages: ['python'],
+            exhausted: true,
+          };
+        }}
+        fetchReadmeImpl={async () => ({
+          content: '# Readme',
+          source: 'github-api',
+          branch: 'main',
+          localDir: '',
+        })}
+      />,
+      { width: 120, height: 30 },
+    );
+
+    try {
+      await settle(session.renderOnce, 150);
+      // Move to second (last) repo
+      session.mockInput.pressArrow('down');
+      await settle(session.renderOnce, 60);
+      expect(fetchMoreCalls).toBe(0);
+
+      // Press down on the last repo -> automatically fetches more
+      session.mockInput.pressArrow('down');
+      await settle(session.renderOnce, 200);
+      expect(fetchMoreCalls).toBe(1);
+      expect(session.captureCharFrame()).toContain('acme/spark');
+    } finally {
+      session.renderer.destroy();
+      rmSync(tmpLib, { recursive: true, force: true });
+    }
+  });
 });

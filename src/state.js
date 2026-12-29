@@ -821,23 +821,7 @@ function handleTrendingKey(state, str, key) {
     return target === state.selected ? noop : { state: { ...state, selected: target }, action: null };
   };
 
-  if (name === 'down' || str === 'j' || str === 'J') {
-    return pendingPage ? noop : moveTo(selected + 1);
-  }
-  if (name === 'up' || str === 'k' || str === 'K') {
-    return pendingPage ? moveTo(lastIndex) : moveTo(selected - 1);
-  }
-
-  if (
-    name === 'right' || name === 'pagedown' || str === 'l' || str === 'L' || str === 'n'
-  ) {
-    if (pendingPage) return noop;
-    const nextPage = page + 1;
-    if (nextPage < pages) return moveTo(nextPage * PAGE_SIZE + offset);
-
-    // Moving past the last loaded page: lazily retrieve the next 2-5 pages
-    // (20-50 entries) in one batch and land on the matching row afterwards.
-    const targetIndex = nextPage * PAGE_SIZE + offset;
+  const requestMore = (targetIndex) => {
     if (topic) {
       if (topic.loadingMore || topic.exhausted) return noop;
       const startPage = Math.max(1, Number(topic.pagesFetched) || 1) + 1;
@@ -863,6 +847,27 @@ function handleTrendingKey(state, str, key) {
       state: { ...started, selected: targetIndex },
       action: { type: 'fetch-more', period: state.period, languages },
     };
+  };
+
+  if (name === 'down' || str === 'j' || str === 'J') {
+    if (pendingPage) return noop;
+    if (selected < lastIndex) return moveTo(selected + 1);
+    return requestMore(count);
+  }
+  if (name === 'up' || str === 'k' || str === 'K') {
+    return pendingPage ? moveTo(lastIndex) : moveTo(selected - 1);
+  }
+
+  if (
+    name === 'right' || name === 'pagedown' || str === 'l' || str === 'L' || str === 'n'
+  ) {
+    if (pendingPage) return noop;
+    const nextPage = page + 1;
+    if (nextPage < pages) return moveTo(nextPage * PAGE_SIZE + offset);
+
+    // Moving past the last loaded page: lazily retrieve the next 2-5 pages
+    // (20-50 entries) in one batch and land on the matching row afterwards.
+    return requestMore(nextPage * PAGE_SIZE + offset);
   }
 
   if (
