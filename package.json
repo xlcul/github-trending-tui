@@ -4,7 +4,8 @@
   "description": "A zero-dependency GitHub Trending explorer TUI that opens repositories in Zen Browser's Little Zen mini browser and downloads them into a tagged local catalogue.",
   "type": "module",
   "bin": {
-    "ghtrend": "bin/ghtrend.js"
+    "ghtrend": "bin/ghtrend.js",
+    "ghtrend-tui": "bin/ghtrend-opentui.ts"
   },
   "files": [
     "bin",
@@ -13,10 +14,14 @@
   ],
   "scripts": {
     "start": "node bin/ghtrend.js",
-    "test": "node --test"
+    "tui": "bun bin/ghtrend-opentui.ts",
+    "test": "node --test",
+    "test:tui": "bun test test/tui.test.tsx test/readme.test.js",
+    "typecheck": "tsc --noEmit"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "bun": ">=1.3.14"
   },
   "keywords": [
     "github",
@@ -25,5 +30,16 @@
     "cli",
     "zen-browser"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "@opentui/core": "^0.9.19",
+    "@opentui/react": "^0.9.19",
+    "react": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "typescript": "^7.1.2"
+  }
 }
