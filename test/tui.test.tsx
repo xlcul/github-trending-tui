@@ -77,14 +77,13 @@ describe('OpenTUI prototype', () => {
     try {
       await settle(session.renderOnce, 300);
       const frame = session.captureCharFrame();
-      expect(frame).toContain('GitHub Trending');
+      expect(frame).toContain('ghtrend');
       expect(frame).toContain('acme/horizon');
       expect(frame).toContain('acme/anvil');
       expect(frame).toContain('README · acme/horizon (github)');
       expect(frame).toContain('Horizon');
       expect(frame).toContain('[CI]');
       expect(frame).toContain('[MIT]');
-      expect(frame).toContain('Main UI');
       expect(frame).toContain('1 image');
     } finally {
       session.renderer.destroy();

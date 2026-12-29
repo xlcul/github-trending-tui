@@ -1,13 +1,13 @@
 import React, { useEffect, useRef } from 'react';
 import path from 'node:path';
 import type { ScrollBoxRenderable } from '@opentui/core';
-import { formatCount } from '../ui.js';
 import { isJobRunning } from '../downloads.js';
-import { THEME, SPINNER_FRAMES } from './theme.ts';
+import { THEME, SPINNER_FRAMES, formatCompactCount } from './theme.ts';
 
 export interface RepoListProps {
   view: string;
   focused: boolean;
+  hasSplitRight: boolean;
   // Trending / Topic
   trendingItems: any[];
   trendingSelected: number;
@@ -37,6 +37,7 @@ export interface RepoListProps {
 export function RepoList({
   view,
   focused,
+  hasSplitRight,
   trendingItems,
   trendingSelected,
   trendingLoading,
@@ -69,7 +70,6 @@ export function RepoList({
         ? catalogueSelected
         : downloadsSelected;
 
-  // Keep the selected card visible when navigating via keyboard.
   useEffect(() => {
     const sb = scrollRef.current;
     if (!sb || activeIndex < 0) return;
@@ -77,7 +77,7 @@ export function RepoList({
     try {
       (sb as any).scrollChildIntoView?.(childId);
     } catch {
-      /* ignore if child not yet laid out */
+      /* ignore */
     }
   }, [activeIndex, view]);
 
@@ -93,14 +93,14 @@ export function RepoList({
     onSelectIndex(index);
   };
 
-  const titleLabel =
+  const sectionLabel =
     view === 'catalogue'
-      ? `Catalogue (${catalogueItems.length})`
+      ? `CATALOGUE · ${catalogueItems.length}`
       : view === 'downloads'
-        ? `Downloads (${jobs.length})`
+        ? `DOWNLOAD QUEUE · ${jobs.length}`
         : topic?.active
-          ? `Topic #${topic.slug} (${trendingItems.length})`
-          : `Trending (${trendingItems.length})`;
+          ? `TOPIC #${String(topic.slug ?? '').toUpperCase()} · ${trendingItems.length}`
+          : `REPOSITORIES · ${trendingItems.length}`;
 
   const renderBody = () => {
     if (view === 'trending') {
@@ -111,8 +111,8 @@ export function RepoList({
               <text fg={THEME.red}>
                 <strong>▲ Could not load repositories</strong>
               </text>
-              <text fg={THEME.text}>{trendingError}</text>
-              <text fg={THEME.muted}>Press r to retry, or pick another period (1-3 / t).</text>
+              <text fg={THEME.textSoft}>{trendingError}</text>
+              <text fg={THEME.muted}>Press r to retry, or switch period with 1–3 / t.</text>
             </box>
           );
         }
@@ -124,7 +124,7 @@ export function RepoList({
                   {spinner} Fetching {topic?.active ? `#${topic.slug}` : 'GitHub Trending'}…
                 </strong>
               </text>
-              <text fg={THEME.muted}>This usually takes a second.</text>
+              <text fg={THEME.muted}>Just a moment.</text>
             </box>
           );
         }
@@ -133,15 +133,18 @@ export function RepoList({
             <text fg={THEME.text}>
               <strong>Nothing trending right now.</strong>
             </text>
-            <text fg={THEME.muted}>Pick another period (t) or refresh (r).</text>
+            <text fg={THEME.muted}>Try another time period (t) or refresh (r).</text>
           </box>
         );
       }
 
       return (
-        <box flexDirection="column" width="100%">
+        <box flexDirection="column" width="100%" gap={1} paddingY={1} paddingX={1}>
           {trendingItems.map((repo, index) => {
             const selected = index === trendingSelected;
+            const owner = repo.owner || String(repo.fullName ?? '').split('/')[0] || '';
+            const name = repo.name || String(repo.fullName ?? '').split('/')[1] || repo.fullName;
+
             return (
               <box
                 key={repo.fullName || index}
@@ -149,44 +152,56 @@ export function RepoList({
                 flexDirection="column"
                 paddingX={1}
                 paddingY={0}
-                backgroundColor={selected ? THEME.surfaceAlt : undefined}
-                border={['bottom']}
-                borderColor={THEME.border}
+                backgroundColor={selected ? THEME.selectedBg : undefined}
+                border={selected ? ['left'] : undefined}
+                borderColor={selected ? (focused ? THEME.green : THEME.blue) : undefined}
                 onMouseDown={() => handleRowClick(index)}
               >
+                {/* Row 1: Rank + owner/repo + compact stats */}
                 <box flexDirection="row" justifyContent="space-between" width="100%" gap={1}>
-                  <text fg={selected ? THEME.green : THEME.text}>
+                  <text fg={THEME.text}>
                     <span fg={selected ? THEME.green : THEME.subtle}>
-                      {selected ? '▌ ' : '  '}
                       {String(index + 1).padStart(2, ' ')}{' '}
                     </span>
-                    <strong>{repo.fullName}</strong>
+                    <span fg={selected ? THEME.muted : THEME.subtle}>{owner}/</span>
+                    <strong fg={selected ? THEME.text : THEME.textSoft}>{name}</strong>
                   </text>
                   <box flexDirection="row" gap={1} flexShrink={0}>
                     {repo.stars != null && (
-                      <text fg={THEME.yellow}>★ {formatCount(repo.stars)}</text>
+                      <text fg={THEME.yellow}>★ {formatCompactCount(repo.stars)}</text>
                     )}
                     {repo.periodStars != null && (
-                      <text fg={THEME.green}>+{formatCount(repo.periodStars)}</text>
+                      <text fg={THEME.green}>+{formatCompactCount(repo.periodStars)}</text>
                     )}
                   </box>
                 </box>
 
-                <box flexDirection="row" justifyContent="space-between" paddingLeft={5} gap={1}>
-                  <text fg={repo.description ? THEME.muted : THEME.subtle}>
+                {/* Row 2: Description */}
+                <box paddingLeft={3}>
+                  <text fg={repo.description ? (selected ? THEME.textSoft : THEME.muted) : THEME.subtle}>
                     {repo.description?.trim() || 'No description provided'}
                   </text>
                 </box>
 
-                <box flexDirection="row" justifyContent="space-between" paddingLeft={5} gap={1}>
-                  <text fg={THEME.blue}>
-                    <a href={repo.url}>{repo.url}</a>
-                  </text>
-                  {repo.language ? (
-                    <text fg={THEME.muted} flexShrink={0}>
-                      <span fg={repo.languageColor || THEME.green}>●</span> {repo.language}
+                {/* Row 3: Compact metadata */}
+                <box flexDirection="row" justifyContent="space-between" paddingLeft={3} gap={1}>
+                  <box flexDirection="row" gap={2}>
+                    {repo.language ? (
+                      <text fg={THEME.muted}>
+                        <span fg={repo.languageColor || THEME.green}>●</span> {repo.language}
+                      </text>
+                    ) : (
+                      <text fg={THEME.subtle}>● —</text>
+                    )}
+                    {repo.forks != null && (
+                      <text fg={THEME.subtle}>⑂ {formatCompactCount(repo.forks)}</text>
+                    )}
+                  </box>
+                  {selected && (
+                    <text fg={THEME.blue}>
+                      <a href={repo.url}>open ↗</a>
                     </text>
-                  ) : null}
+                  )}
                 </box>
               </box>
             );
@@ -203,7 +218,7 @@ export function RepoList({
               <text fg={THEME.blue}>
                 {trendingLoadingMore
                   ? `${spinner} Loading more repositories…`
-                  : '+ Load more repositories (click or press →)'}
+                  : '+ Load more repositories'}
               </text>
             </box>
           )}
@@ -219,7 +234,7 @@ export function RepoList({
               <strong>No downloaded repositories yet</strong>
             </text>
             <text fg={THEME.muted}>
-              Press d on a Trending repo to clone it, or press a to add owner/repo.
+              Press d on a Trending repo to clone it, or a to add owner/repo.
             </text>
             <text fg={THEME.blue}>{libraryDir}</text>
           </box>
@@ -238,13 +253,11 @@ export function RepoList({
       }
 
       return (
-        <box flexDirection="column" width="100%">
+        <box flexDirection="column" width="100%" gap={1} paddingY={1} paddingX={1}>
           {catalogueItems.map((entry, index) => {
             const selected = index === catalogueSelected;
             const folder = path.join(libraryDir, entry.owner, entry.name);
-            const tags = Array.isArray(entry.tags) && entry.tags.length > 0
-              ? entry.tags.map((t: string) => `#${t}`).join('  ')
-              : 'No tags — press t to add';
+            const hasTags = Array.isArray(entry.tags) && entry.tags.length > 0;
 
             return (
               <box
@@ -252,40 +265,42 @@ export function RepoList({
                 id={`list-item-catalogue-${index}`}
                 flexDirection="column"
                 paddingX={1}
-                backgroundColor={selected ? THEME.surfaceAlt : undefined}
-                border={['bottom']}
-                borderColor={THEME.border}
+                backgroundColor={selected ? THEME.selectedBg : undefined}
+                border={selected ? ['left'] : undefined}
+                borderColor={selected ? THEME.purple : undefined}
                 onMouseDown={() => handleRowClick(index)}
               >
                 <box flexDirection="row" justifyContent="space-between" width="100%" gap={1}>
-                  <text fg={selected ? THEME.green : THEME.text}>
-                    <span fg={selected ? THEME.green : THEME.subtle}>
-                      {selected ? '▌ ' : '  '}
+                  <text fg={THEME.text}>
+                    <span fg={selected ? THEME.purple : THEME.subtle}>
                       {String(index + 1).padStart(2, ' ')}{' '}
                     </span>
-                    <strong>{entry.fullName}</strong>
+                    <span fg={THEME.subtle}>{entry.owner}/</span>
+                    <strong fg={selected ? THEME.text : THEME.textSoft}>{entry.name}</strong>
                   </text>
                   <box flexDirection="row" gap={1} flexShrink={0}>
                     {entry.stars != null && (
-                      <text fg={THEME.yellow}>★ {formatCount(entry.stars)}</text>
+                      <text fg={THEME.yellow}>★ {formatCompactCount(entry.stars)}</text>
                     )}
                     {entry.language && <text fg={THEME.muted}>● {entry.language}</text>}
                     {entry.available === false && (
-                      <text fg={THEME.red}>
-                        <strong>missing</strong>
-                      </text>
+                      <box paddingX={1} backgroundColor={THEME.redSoft}>
+                        <text fg={THEME.red}>missing</text>
+                      </box>
                     )}
                   </box>
                 </box>
 
-                <box paddingLeft={5}>
-                  <text fg={Array.isArray(entry.tags) && entry.tags.length > 0 ? THEME.purple : THEME.subtle}>
-                    {tags}
+                <box paddingLeft={3}>
+                  <text fg={hasTags ? THEME.purple : THEME.subtle}>
+                    {hasTags
+                      ? entry.tags.map((t: string) => `#${t}`).join('  ')
+                      : 'No tags · press t to tag'}
                   </text>
                 </box>
 
-                <box paddingLeft={5}>
-                  <text fg={entry.available === false ? THEME.red : THEME.blue}>→ {folder}</text>
+                <box paddingLeft={3}>
+                  <text fg={entry.available === false ? THEME.red : THEME.subtle}>{folder}</text>
                 </box>
               </box>
             );
@@ -299,23 +314,23 @@ export function RepoList({
       return (
         <box flexDirection="column" padding={2} gap={1}>
           <text fg={THEME.text}>
-            <strong>Nothing in the download queue</strong>
+            <strong>Download queue is empty</strong>
           </text>
-          <text fg={THEME.muted}>Press d on a trending repository to download it.</text>
-          <text fg={THEME.subtle}>Packages are cloned into {libraryDir}</text>
+          <text fg={THEME.muted}>Press d on a repository to clone it into your catalogue.</text>
+          <text fg={THEME.subtle}>{libraryDir}</text>
         </box>
       );
     }
 
     return (
-      <box flexDirection="column" width="100%">
+      <box flexDirection="column" width="100%" gap={1} paddingY={1} paddingX={1}>
         {jobs.map((job, index) => {
           const selected = index === downloadsSelected;
           const running = isJobRunning(job.status) && job.phase !== 'Cancelling';
           const percent = Math.max(0, Math.min(100, Math.round(Number(job.percent ?? 0))));
-          const barLen = 16;
+          const barLen = 18;
           const filled = Math.round((barLen * percent) / 100);
-          const bar = '█'.repeat(filled) + '░'.repeat(barLen - filled);
+          const bar = '━'.repeat(filled) + '─'.repeat(barLen - filled);
 
           const statusColor =
             job.status === 'done'
@@ -342,16 +357,13 @@ export function RepoList({
               id={`list-item-downloads-${index}`}
               flexDirection="column"
               paddingX={1}
-              backgroundColor={selected ? THEME.surfaceAlt : undefined}
-              border={['bottom']}
-              borderColor={THEME.border}
+              backgroundColor={selected ? THEME.selectedBg : undefined}
+              border={selected ? ['left'] : undefined}
+              borderColor={selected ? THEME.yellow : undefined}
               onMouseDown={() => handleRowClick(index)}
             >
               <box flexDirection="row" justifyContent="space-between" width="100%" gap={1}>
-                <text fg={selected ? THEME.green : THEME.text}>
-                  <span fg={selected ? THEME.green : THEME.subtle}>
-                    {selected ? '▌ ' : '  '}
-                  </span>
+                <text fg={THEME.text}>
                   <span fg={statusColor}>{icon} </span>
                   <strong>{job.fullName}</strong>
                 </text>
@@ -359,34 +371,34 @@ export function RepoList({
                 {(running || job.status === 'queued') && (
                   <box
                     paddingX={1}
-                    backgroundColor={THEME.surface}
+                    backgroundColor={THEME.redSoft}
                     onMouseDown={() => onCancelJob(job.id)}
                   >
-                    <text fg={THEME.red}>[x Cancel]</text>
+                    <text fg={THEME.red}>cancel</text>
                   </box>
                 )}
               </box>
 
-              <box paddingLeft={4}>
+              <box paddingLeft={2}>
                 {running ? (
                   <text fg={THEME.blue}>
-                    {job.phase || 'Downloading'}  {bar}  {percent}%
+                    {job.phase || 'Cloning'}  {bar}  {percent}%
                   </text>
                 ) : (
                   <text fg={statusColor}>
                     {job.status === 'done'
-                      ? 'Finished — press Enter to open folder'
+                      ? 'Completed · press Enter to open folder'
                       : job.status === 'failed'
                         ? job.error || 'git failed'
                         : job.status === 'queued'
-                          ? 'Waiting in queue…'
+                          ? 'Queued…'
                           : 'Cancelled'}
                   </text>
                 )}
               </box>
 
-              <box paddingLeft={4}>
-                <text fg={THEME.subtle}>→ {job.dest || ''}</text>
+              <box paddingLeft={2}>
+                <text fg={THEME.subtle}>{job.dest || ''}</text>
               </box>
             </box>
           );
@@ -399,13 +411,30 @@ export function RepoList({
     <box
       flexDirection="column"
       flexGrow={1}
-      border
-      borderStyle="rounded"
-      borderColor={focused ? THEME.borderFocus : THEME.border}
-      title={` ${titleLabel} `}
-      backgroundColor={THEME.bg}
+      backgroundColor={THEME.panel}
+      border={hasSplitRight ? ['right'] : undefined}
+      borderColor={THEME.border}
       onMouseDown={onFocus}
     >
+      {/* Subtle pane subheader */}
+      <box
+        flexDirection="row"
+        justifyContent="space-between"
+        alignItems="center"
+        flexShrink={0}
+        height={2}
+        paddingX={2}
+        backgroundColor={THEME.panel}
+        border={['bottom']}
+        borderColor={THEME.borderMuted}
+      >
+        <text fg={focused ? THEME.textSoft : THEME.subtle}>
+          <span fg={focused ? THEME.green : THEME.subtle}>● </span>
+          <strong>{sectionLabel}</strong>
+        </text>
+        <text fg={THEME.subtle}>{focused ? 'focused' : 'click / space'}</text>
+      </box>
+
       <scrollbox
         ref={scrollRef}
         flexGrow={1}

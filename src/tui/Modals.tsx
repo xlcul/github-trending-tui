@@ -33,13 +33,12 @@ export function ConfirmModal({ prompt, libraryDir, onConfirm, onCancel }: Confir
         flexDirection="column"
         width={62}
         maxWidth="90%"
-        padding={1}
+        padding={2}
         gap={1}
         border
         borderStyle="rounded"
         borderColor={accent}
         backgroundColor={THEME.surface}
-        title={isDownload ? ' Confirm Download ' : ' Confirm Remove '}
       >
         <text fg={accent}>
           <strong>
@@ -49,29 +48,31 @@ export function ConfirmModal({ prompt, libraryDir, onConfirm, onCancel }: Confir
 
         <text fg={THEME.muted}>
           {isDownload
-            ? 'Clones the repository (shallow) into:'
-            : 'Deletes this folder and its catalogue entry:'}
+            ? 'Clones a shallow copy into:'
+            : 'Deletes this folder and removes it from your catalogue:'}
         </text>
-        <text fg={THEME.text}>{dest}</text>
+        <box paddingX={1} backgroundColor={THEME.bg}>
+          <text fg={THEME.textSoft}>{dest}</text>
+        </box>
 
-        <box flexDirection="row" gap={2} marginTop={1}>
+        <box flexDirection="row" justifyContent="flex-end" gap={2} marginTop={1}>
           <box
             paddingX={2}
-            backgroundColor={choice === 'yes' ? accent : THEME.surfaceAlt}
-            onMouseDown={onConfirm}
+            backgroundColor={choice === 'no' ? THEME.surfaceAlt : THEME.panel}
+            onMouseDown={onCancel}
           >
-            <text fg={choice === 'yes' ? THEME.onAccent : THEME.muted}>
-              <strong>[y] {isDownload ? 'Yes, download' : 'Yes, delete'}</strong>
+            <text fg={choice === 'no' ? THEME.text : THEME.muted}>
+              {choice === 'no' ? <strong>[n] Cancel</strong> : '[n] Cancel'}
             </text>
           </box>
 
           <box
             paddingX={2}
-            backgroundColor={choice === 'no' ? THEME.green : THEME.surfaceAlt}
-            onMouseDown={onCancel}
+            backgroundColor={choice === 'yes' ? accent : THEME.panel}
+            onMouseDown={onConfirm}
           >
-            <text fg={choice === 'no' ? THEME.onAccent : THEME.muted}>
-              <strong>[n] No</strong>
+            <text fg={choice === 'yes' ? THEME.onAccent : THEME.muted}>
+              <strong>[y] {isDownload ? 'Download' : 'Delete'}</strong>
             </text>
           </box>
         </box>
@@ -103,29 +104,29 @@ export function TextPromptModal({
   let infoColor: string = THEME.muted;
 
   if (prompt.type === 'tags') {
-    title = `Tags for ${prompt.entry?.fullName ?? ''}`;
-    hint = 'Comma-separated tags, e.g. ai, agents, cli. Enter saves, Esc cancels.';
+    title = `Tags · ${prompt.entry?.fullName ?? ''}`;
+    hint = 'Comma-separated tags (e.g. ai, agents, cli).';
     placeholder = 'ai, cli, rust';
   } else if (prompt.type === 'filter') {
     title = 'Filter catalogue';
-    hint = 'Match name, owner, language, #tag or description. Enter keeps, Esc reverts.';
+    hint = 'Match name, owner, language, #tag, or description.';
     placeholder = 'e.g. #ai rust';
     const visibleCount = visibleCatalogue({ ...state, catalogueQuery: value }).length;
     const total = Array.isArray(state.catalogue) ? state.catalogue.length : 0;
     info = `${visibleCount} of ${total} ${total === 1 ? 'package' : 'packages'} match`;
     infoColor = THEME.blue;
   } else if (prompt.type === 'add') {
-    title = 'Add a repository';
-    hint = 'Enter owner/repo or a GitHub URL (e.g. microsoft/vscode).';
-    placeholder = 'owner/repo';
+    title = 'Add repository';
+    hint = 'Enter owner/repo or a GitHub URL.';
+    placeholder = 'microsoft/vscode';
     if (prompt.error) {
       info = prompt.error;
       infoColor = THEME.red;
     }
   } else if (prompt.type === 'topic') {
-    title = 'Search GitHub by topic tag';
-    hint = 'Type a topic tag, e.g. ai, cli or react. Enter searches github.com/topics.';
-    placeholder = 'ai';
+    title = 'Search GitHub topics';
+    hint = 'Type a topic tag to browse github.com/topics.';
+    placeholder = 'ai, cli, react';
     if (prompt.error) {
       info = prompt.error;
       infoColor = THEME.red;
@@ -151,19 +152,27 @@ export function TextPromptModal({
     >
       <box
         flexDirection="column"
-        width={66}
+        width={64}
         maxWidth="92%"
-        padding={1}
+        padding={2}
         gap={1}
         border
         borderStyle="rounded"
         borderColor={THEME.blue}
         backgroundColor={THEME.surface}
-        title={` ${title} `}
       >
+        <text fg={THEME.text}>
+          <strong>{title}</strong>
+        </text>
         <text fg={THEME.muted}>{hint}</text>
 
-        <box border borderStyle="rounded" borderColor={THEME.borderFocus} paddingX={1}>
+        <box
+          paddingX={1}
+          backgroundColor={THEME.inputBg}
+          border
+          borderStyle="rounded"
+          borderColor={THEME.borderFocus}
+        >
           <input
             focused
             value={value}
@@ -176,14 +185,14 @@ export function TextPromptModal({
 
         {info ? <text fg={infoColor}>{info}</text> : null}
 
-        <box flexDirection="row" gap={2}>
-          <box paddingX={2} backgroundColor={THEME.green} onMouseDown={() => onSubmit(value)}>
-            <text fg={THEME.onAccent}>
-              <strong>Enter · Submit</strong>
-            </text>
-          </box>
-          <box paddingX={2} backgroundColor={THEME.surfaceAlt} onMouseDown={onCancel}>
+        <box flexDirection="row" justifyContent="flex-end" gap={2}>
+          <box paddingX={2} backgroundColor={THEME.panel} onMouseDown={onCancel}>
             <text fg={THEME.muted}>Esc · Cancel</text>
+          </box>
+          <box paddingX={2} backgroundColor={THEME.blue} onMouseDown={() => onSubmit(value)}>
+            <text fg={THEME.onAccent}>
+              <strong>Enter · Apply</strong>
+            </text>
           </box>
         </box>
       </box>
@@ -201,7 +210,7 @@ const HELP_SECTIONS = [
     rows: [
       ['Mouse Wheel', 'Scroll whichever pane the cursor is over (list or README)'],
       ['Click / Dbl-Click', 'Select item or tab / Double-click opens in Little Zen or folder'],
-      ['p', 'Cycle preview layout: Split -> Full-screen README -> List only'],
+      ['p', 'Cycle layout: Split -> Full-screen README -> List only'],
       ['Space', 'Toggle focus between Repository List and README Preview'],
       ['i', 'Cycle image protocol: auto -> blocks -> off (Kitty/Sixel/Blocks)'],
       ['c', 'Copy selected repository URL to clipboard (OSC-52)'],
@@ -248,14 +257,30 @@ export function HelpModal({ onClose }: HelpModalProps) {
         flexDirection="column"
         width={76}
         maxWidth="94%"
-        height="84%"
+        height="82%"
         border
         borderStyle="rounded"
-        borderColor={THEME.green}
+        borderColor={THEME.blue}
         backgroundColor={THEME.surface}
-        title=" Keys & Mouse — OpenTUI Prototype (? or Esc to close) "
       >
-        <scrollbox flexGrow={1} padding={1} scrollY focused>
+        <box
+          flexDirection="row"
+          justifyContent="space-between"
+          alignItems="center"
+          flexShrink={0}
+          height={2}
+          paddingX={2}
+          backgroundColor={THEME.panel}
+          border={['bottom']}
+          borderColor={THEME.border}
+        >
+          <text fg={THEME.text}>
+            <strong>Keyboard & Mouse Shortcuts</strong>
+          </text>
+          <text fg={THEME.muted}>? or Esc to close</text>
+        </box>
+
+        <scrollbox flexGrow={1} padding={2} scrollY focused>
           <box flexDirection="column" gap={1}>
             {HELP_SECTIONS.map((section) => (
               <box key={section.header} flexDirection="column" marginBottom={1}>
@@ -269,7 +294,7 @@ export function HelpModal({ onClose }: HelpModalProps) {
                         <strong>{keys}</strong>
                       </text>
                     </box>
-                    <text fg={THEME.text}>{desc}</text>
+                    <text fg={THEME.textSoft}>{desc}</text>
                   </box>
                 ))}
               </box>
@@ -280,13 +305,17 @@ export function HelpModal({ onClose }: HelpModalProps) {
         <box
           flexDirection="row"
           justifyContent="flex-end"
-          paddingX={1}
+          flexShrink={0}
+          height={2}
+          paddingX={2}
+          alignItems="center"
+          backgroundColor={THEME.panel}
           border={['top']}
           borderColor={THEME.border}
         >
-          <box paddingX={2} backgroundColor={THEME.green} onMouseDown={onClose}>
-            <text fg={THEME.onAccent}>
-              <strong>Close (? / Esc)</strong>
+          <box paddingX={2} backgroundColor={THEME.blueSoft} onMouseDown={onClose}>
+            <text fg={THEME.blue}>
+              <strong>Close</strong>
             </text>
           </box>
         </box>

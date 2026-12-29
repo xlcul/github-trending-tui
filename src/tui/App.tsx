@@ -955,6 +955,9 @@ export function App({
   const cyclePreviewMode = useCallback(() => {
     setPreviewMode((curr) => {
       const active = curr === 'auto' ? (width >= WIDE_SPLIT_MIN_WIDTH ? 'split' : 'hidden') : curr;
+      if (width < 96) {
+        return active === 'hidden' ? 'full' : 'hidden';
+      }
       if (active === 'split') return 'full';
       if (active === 'full') return 'hidden';
       return 'split';
@@ -1115,7 +1118,7 @@ export function App({
       />
 
       {/* Main workspace: List + Optional README Split Pane */}
-      <box flexDirection="row" flexGrow={1} width="100%" gap={showList && showPreview ? 1 : 0}>
+      <box flexDirection="row" flexGrow={1} width="100%" gap={0}>
         {showList && (
           <box
             flexDirection="column"
@@ -1125,6 +1128,7 @@ export function App({
             <RepoList
               view={view}
               focused={focusPane === 'list'}
+              hasSplitRight={showPreview}
               trendingItems={trendingItems}
               trendingSelected={trendingSelected}
               trendingLoading={Boolean(trendingEntry.loading || trendingEntry.fetchedAt == null)}
@@ -1188,6 +1192,7 @@ export function App({
               onCyclePreviewMode={cyclePreviewMode}
               onOpenUrl={handleOpenUrl}
               onCopyUrl={handleCopyUrl}
+              onDownload={() => dispatchKey('d', { name: 'd' })}
             />
           </box>
         )}

@@ -36,7 +36,17 @@ export function Footer({
   const spinner = SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length];
   const openLabel = browser === 'zen' ? 'Little Zen' : 'open';
 
-  let leftContent: React.ReactNode;
+  // OpenCode-style mode badge on the far left
+  const modeBadge =
+    focusPane === 'readme' && showPreview
+      ? { label: 'README', fg: THEME.blue, bg: THEME.blueSoft }
+      : view === 'catalogue'
+        ? { label: 'CATALOGUE', fg: THEME.purple, bg: THEME.purpleSoft }
+        : view === 'downloads'
+          ? { label: 'QUEUE', fg: THEME.yellow, bg: THEME.surfaceAlt }
+          : { label: 'TRENDING', fg: THEME.green, bg: THEME.greenSoft };
+
+  let centerContent: React.ReactNode;
   if (status?.text) {
     const toneColor =
       status.tone === 'error'
@@ -44,69 +54,70 @@ export function Footer({
         : status.tone === 'success'
           ? THEME.green
           : THEME.blue;
-    leftContent = (
+    centerContent = (
       <text fg={toneColor}>
         <strong>{status.text}</strong>
       </text>
     );
   } else if (loadingLabel) {
-    leftContent = (
+    centerContent = (
       <text fg={THEME.blue}>
         {spinner} {loadingLabel}
       </text>
     );
   } else if (errorLabel) {
-    leftContent = <text fg={THEME.red}>▲ {errorLabel}</text>;
+    centerContent = <text fg={THEME.red}>▲ {errorLabel}</text>;
   } else if (activeJobLabel && view !== 'downloads') {
-    leftContent = (
+    centerContent = (
       <text fg={THEME.blue}>
-        {spinner} {activeJobLabel} · D downloads
+        {spinner} {activeJobLabel} <span fg={THEME.subtle}>·</span>{' '}
+        <strong fg={THEME.textSoft}>D</strong> <span fg={THEME.muted}>queue</span>
       </text>
     );
   } else if (focusPane === 'readme' && showPreview) {
-    leftContent = (
+    centerContent = (
       <text fg={THEME.muted}>
-        <strong fg={THEME.text}>↑↓/Wheel</strong> scroll ·{' '}
-        <strong fg={THEME.text}>Space/Tab</strong> list ·{' '}
-        <strong fg={THEME.text}>p</strong> layout ·{' '}
-        <strong fg={THEME.text}>i</strong> images ({imageProtocol}) ·{' '}
-        <strong fg={THEME.text}>c</strong> copy ·{' '}
-        <strong fg={THEME.text}>?</strong> help
+        <strong fg={THEME.textSoft}>↑↓/wheel</strong> scroll  {' '}
+        <strong fg={THEME.textSoft}>space</strong> list  {' '}
+        <strong fg={THEME.textSoft}>p</strong> layout  {' '}
+        <strong fg={THEME.textSoft}>i</strong> img:{imageProtocol}  {' '}
+        <strong fg={THEME.textSoft}>c</strong> copy  {' '}
+        <strong fg={THEME.textSoft}>?</strong> help
       </text>
     );
   } else if (view === 'catalogue') {
-    leftContent = (
+    centerContent = (
       <text fg={THEME.muted}>
-        <strong fg={THEME.text}>↑↓</strong> move ·{' '}
-        <strong fg={THEME.text}>Enter</strong> folder ·{' '}
-        <strong fg={THEME.text}>u</strong> update ·{' '}
-        <strong fg={THEME.text}>/</strong> filter ·{' '}
-        <strong fg={THEME.text}>t</strong> tags ·{' '}
-        <strong fg={THEME.text}>p</strong> preview ·{' '}
-        <strong fg={THEME.text}>?</strong> help
+        <strong fg={THEME.textSoft}>↑↓</strong> move  {' '}
+        <strong fg={THEME.textSoft}>⏎</strong> folder  {' '}
+        <strong fg={THEME.textSoft}>u</strong> update  {' '}
+        <strong fg={THEME.textSoft}>/</strong> filter  {' '}
+        <strong fg={THEME.textSoft}>t</strong> tags  {' '}
+        <strong fg={THEME.textSoft}>p</strong> preview  {' '}
+        <strong fg={THEME.textSoft}>?</strong> help
       </text>
     );
   } else if (view === 'downloads') {
-    leftContent = (
+    centerContent = (
       <text fg={THEME.muted}>
-        <strong fg={THEME.text}>↑↓</strong> move ·{' '}
-        <strong fg={THEME.text}>x</strong> cancel ·{' '}
-        <strong fg={THEME.text}>Enter</strong> folder ·{' '}
-        <strong fg={THEME.text}>Tab</strong> tabs ·{' '}
-        <strong fg={THEME.text}>?</strong> help ·{' '}
-        <strong fg={THEME.text}>q</strong> quit
+        <strong fg={THEME.textSoft}>↑↓</strong> move  {' '}
+        <strong fg={THEME.textSoft}>x</strong> cancel  {' '}
+        <strong fg={THEME.textSoft}>⏎</strong> folder  {' '}
+        <strong fg={THEME.textSoft}>tab</strong> views  {' '}
+        <strong fg={THEME.textSoft}>?</strong> help  {' '}
+        <strong fg={THEME.textSoft}>q</strong> quit
       </text>
     );
   } else {
-    leftContent = (
+    centerContent = (
       <text fg={THEME.muted}>
-        <strong fg={THEME.text}>↑↓/Wheel</strong> move ·{' '}
-        <strong fg={THEME.text}>Enter</strong> {openLabel} ·{' '}
-        <strong fg={THEME.text}>d</strong> download ·{' '}
-        <strong fg={THEME.text}>p</strong> preview ·{' '}
-        <strong fg={THEME.text}>s</strong> topic ·{' '}
-        <strong fg={THEME.text}>c</strong> copy ·{' '}
-        <strong fg={THEME.text}>?</strong> help
+        <strong fg={THEME.textSoft}>↑↓/wheel</strong> move  {' '}
+        <strong fg={THEME.textSoft}>⏎</strong> {openLabel}  {' '}
+        <strong fg={THEME.textSoft}>d</strong> clone  {' '}
+        <strong fg={THEME.textSoft}>p</strong> layout  {' '}
+        <strong fg={THEME.textSoft}>s</strong> topic  {' '}
+        <strong fg={THEME.textSoft}>c</strong> copy  {' '}
+        <strong fg={THEME.textSoft}>?</strong> help
       </text>
     );
   }
@@ -118,17 +129,25 @@ export function Footer({
       flexDirection="row"
       justifyContent="space-between"
       alignItems="center"
-      paddingX={1}
-      backgroundColor={THEME.surface}
+      flexShrink={0}
+      height={2}
+      paddingX={2}
+      gap={2}
+      backgroundColor={THEME.panel}
       border={['top']}
       borderColor={THEME.border}
     >
-      <box flexGrow={1} flexShrink={1} overflow="hidden">
-        {leftContent}
+      <box flexDirection="row" alignItems="center" gap={2} flexGrow={1} flexShrink={1} overflow="hidden">
+        <box paddingX={1} backgroundColor={modeBadge.bg} flexShrink={0}>
+          <text fg={modeBadge.fg}>
+            <strong>{modeBadge.label}</strong>
+          </text>
+        </box>
+        {centerContent}
       </box>
 
       <box flexDirection="row" gap={1} flexShrink={0} onMouseDown={onToggleHelp}>
-        <text fg={THEME.muted}>
+        <text fg={THEME.subtle}>
           {rightSummary}
           {clock}
         </text>
