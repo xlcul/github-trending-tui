@@ -21,6 +21,7 @@ import {
   listCatalogue,
   makeCatalogueEntry,
   addCatalogueEntry,
+  toggleStarredRepo,
   touchCatalogueEntry,
   updateCatalogueEntry,
   removePackage,
@@ -108,7 +109,7 @@ export function runTui({
       fetchTrendingMore({ since, languages, exclude, signal }));
   const doTopicFetch =
     fetchTopicImpl ??
-    ((slug, { signal, page }) => fetchTopic({ tag: slug, page, signal }));
+    ((slug, { signal, page, sort }) => fetchTopic({ tag: slug, page, sort, signal }));
   const libraryRoot = path.resolve(libraryDir || resolveLibraryDir({ env }));
 
   let initialCatalogue = [];
@@ -283,10 +284,18 @@ export function runTui({
   /* Topic search (Trending "s")                                            */
   /* ---------------------------------------------------------------------- */
 
-  function ensureTopic(slug, query = slug, force = false) {
+  function ensureTopic(slug, query = slug, force = false, sort = state.topic?.sort) {
     if (closed || !slug) return;
     const current = state.topic;
-    if (!force && current?.active && current.slug === slug && isCacheFresh(current)) return;
+    if (
+      !force &&
+      current?.active &&
+      current.slug === slug &&
+      current.sort === sort &&
+      isCacheFresh(current)
+    ) {
+      return;
+    }
 
     // A newer search supersedes any request still in flight.
     if (topicRequest) {
@@ -299,19 +308,20 @@ export function runTui({
     }
     abortTopicMore();
 
-    state = topicFetchStarted(state, { slug, query });
+    state = topicFetchStarted(state, { slug, query, sort });
     const controller = new AbortController();
-    const request = { slug, controller };
+    const request = { slug, sort, controller };
     topicRequest = request;
     draw();
 
     Promise.resolve()
-      .then(() => doTopicFetch(slug, { signal: controller.signal }))
+      .then(() => doTopicFetch(slug, { signal: controller.signal, sort }))
       .then((result) => {
         if (closed || topicRequest !== request) return;
         topicRequest = null;
         state = topicFetchSucceeded(state, {
           slug,
+          sort,
           items: result?.items ?? [],
           fetchedAt: result?.fetchedAt ?? Date.now(),
           pagesFetched: result?.page ?? 1,
@@ -720,11 +730,26 @@ export function runTui({
         ensureTopicMore(action);
         break;
       case 'fetch-topic':
-        ensureTopic(action.slug, action.query ?? action.slug, Boolean(action.force));
+        ensureTopic(action.slug, action.query ?? action.slug, Boolean(action.force), action.sort);
         break;
       case 'open':
         handleOpen(action);
         break;
+      case 'toggle-star': {
+        try {
+          const result = toggleStarredRepo(libraryRoot, action.repo);
+          state = setCatalogue(state, result.entries);
+          showStatus(
+            result.starred
+              ? `Starred ${action.repo.fullName}`
+              : `Removed star from ${action.repo.fullName}`,
+            result.starred ? 'success' : 'info',
+          );
+        } catch (err) {
+          showStatus(`Could not star ${action.repo.fullName}: ${err?.message || err}`, 'error');
+        }
+        break;
+      }
       case 'download':
       case 'add-repo':
         handleDownload({ repo: action.repo });
@@ -735,6 +760,32 @@ export function runTui({
       case 'update':
         handleUpdate(action);
         break;
+      case 'update-all': {
+        const targets = Array.isArray(action.entries) ? action.entries : [];
+        let queued = 0;
+        for (const entry of targets) {
+          const dest = repoDir(libraryRoot, entry.owner, entry.name);
+          if (!existsSync(dest)) continue;
+          const result = manager.enqueue({
+            repo: {
+              owner: entry.owner,
+              name: entry.name,
+              fullName: entry.fullName,
+              url: entry.url,
+            },
+            kind: 'update',
+          });
+          if (result.ok) queued += 1;
+        }
+        state = setJobs(state, manager.list());
+        showStatus(
+          queued > 0
+            ? `Queued updates for ${queued} ${queued === 1 ? 'repository' : 'repositories'}.`
+            : 'No downloaded repositories could be queued for update.',
+          'info',
+        );
+        break;
+      }
       case 'remove':
         handleRemove(action);
         break;
@@ -843,7 +894,9 @@ export function runTui({
 
   spinnerTimer = setInterval(() => {
     if (closed) return;
-    const anyLoading = Object.values(state.cache).some((entry) => entry.loading);
+    const anyLoading =
+      Object.values(state.cache).some((entry) => entry.loading || entry.loadingMore) ||
+      Boolean(state.topic?.loading || state.topic?.loadingMore);
     const anyRunning = state.jobs.some((job) => isJobRunning(job.status));
     if (!anyLoading && !anyRunning) return;
     spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;

@@ -146,6 +146,8 @@ function sanitizeEntry(raw) {
     path: `${owner}/${name}`,
     downloadedAt: timestamp(raw.downloadedAt),
     updatedAt: timestamp(raw.updatedAt),
+    starred: Boolean(raw.starred),
+    starredAt: timestamp(raw.starredAt),
   };
 }
 
@@ -232,7 +234,21 @@ export function makeCatalogueEntry(repo, { tags, now = Date.now() } = {}) {
   return entry;
 }
 
-/** Add or replace an entry, keeping the original download date and custom tags. */
+/** Build a starred-only catalogue entry (bookmarked without cloning). */
+export function makeStarredEntry(repo, { tags, now = Date.now() } = {}) {
+  const entry = sanitizeEntry({
+    ...repo,
+    tags: tags ?? defaultTags(repo),
+    downloadedAt: null,
+    updatedAt: null,
+    starred: true,
+    starredAt: now,
+  });
+  if (!entry) throw new Error(`Invalid repository: ${repo?.fullName ?? '(unknown)'}`);
+  return entry;
+}
+
+/** Add or replace an entry, keeping the original download date, star state and custom tags. */
 export function addCatalogueEntry(libraryDir, entry, { fsImpl = fs } = {}) {
   const manifest = readManifest(libraryDir, { fsImpl });
   const clean = sanitizeEntry(entry);
@@ -245,6 +261,8 @@ export function addCatalogueEntry(libraryDir, entry, { fsImpl = fs } = {}) {
       ...clean,
       tags: normalizeTags([...existing.tags, ...clean.tags]),
       downloadedAt: existing.downloadedAt ?? clean.downloadedAt,
+      starred: Boolean(existing.starred || clean.starred),
+      starredAt: existing.starredAt ?? clean.starredAt,
     };
     repos = manifest.repos.with(index, merged);
   } else {
@@ -252,6 +270,50 @@ export function addCatalogueEntry(libraryDir, entry, { fsImpl = fs } = {}) {
   }
   writeManifest(libraryDir, { version: MANIFEST_VERSION, repos }, { fsImpl });
   return listCatalogue(libraryDir, { fsImpl });
+}
+
+/**
+ * Toggle star/bookmark status for a repository without cloning it.
+ * - Not in catalogue -> adds a starred-only entry.
+ * - In catalogue (downloaded, not starred) -> marks starred: true.
+ * - In catalogue (starred + downloaded) -> sets starred: false, keeping local clone.
+ * - In catalogue (starred-only) -> removes entry from manifest.
+ */
+export function toggleStarredRepo(libraryDir, repo, { now = Date.now(), fsImpl = fs } = {}) {
+  const identity = identityOf(repo);
+  if (!identity) throw new Error(`Invalid repository: ${repo?.fullName ?? '(unknown)'}`);
+  const manifest = readManifest(libraryDir, { fsImpl });
+  const index = manifest.repos.findIndex((item) => item.id === identity.fullName);
+
+  if (index >= 0) {
+    const existing = manifest.repos[index];
+    if (existing.starred) {
+      if (existing.downloadedAt != null) {
+        const updated = { ...existing, starred: false, starredAt: null };
+        const repos = manifest.repos.with(index, updated);
+        writeManifest(libraryDir, { version: MANIFEST_VERSION, repos }, { fsImpl });
+        return { starred: false, keptClone: true, entries: listCatalogue(libraryDir, { fsImpl }) };
+      }
+      const repos = manifest.repos.filter((item) => item.id !== identity.fullName);
+      writeManifest(libraryDir, { version: MANIFEST_VERSION, repos }, { fsImpl });
+      return { starred: false, keptClone: false, entries: listCatalogue(libraryDir, { fsImpl }) };
+    }
+
+    const updated = sanitizeEntry({
+      ...existing,
+      starred: true,
+      starredAt: now,
+      tags: normalizeTags([...existing.tags, ...(Array.isArray(repo?.topics) ? repo.topics : [])]),
+    });
+    const repos = manifest.repos.with(index, updated);
+    writeManifest(libraryDir, { version: MANIFEST_VERSION, repos }, { fsImpl });
+    return { starred: true, keptClone: true, entries: listCatalogue(libraryDir, { fsImpl }) };
+  }
+
+  const entry = makeStarredEntry(repo, { now });
+  const repos = [...manifest.repos, entry];
+  writeManifest(libraryDir, { version: MANIFEST_VERSION, repos }, { fsImpl });
+  return { starred: true, keptClone: false, entry, entries: listCatalogue(libraryDir, { fsImpl }) };
 }
 
 /** Patch an existing entry (for example its tags or updatedAt timestamp). */

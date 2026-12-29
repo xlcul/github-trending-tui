@@ -38,12 +38,18 @@ export interface ReadmePaneProps {
   imageProtocol: ImageProtocolSetting;
   spinnerFrame: number;
   isFullScreen: boolean;
+  isCloned?: boolean;
+  isStarred?: boolean;
+  topics?: string[];
+  scrollBoxRef?: React.MutableRefObject<ScrollBoxRenderable | null>;
   onFocus: () => void;
   onToggleImages: () => void;
   onCyclePreviewMode: () => void;
   onOpenUrl: (url: string, label?: string) => void;
   onCopyUrl: () => void;
   onDownload: () => void;
+  onToggleStar?: () => void;
+  onSelectTopic?: (slug: string) => void;
 }
 
 interface ScreenshotCardProps {
@@ -118,14 +124,21 @@ export function ReadmePane({
   imageProtocol,
   spinnerFrame,
   isFullScreen,
+  isCloned = false,
+  isStarred = false,
+  topics = [],
+  scrollBoxRef,
   onFocus,
   onToggleImages,
   onCyclePreviewMode,
   onOpenUrl,
   onCopyUrl,
   onDownload,
+  onToggleStar,
+  onSelectTopic,
 }: ReadmePaneProps) {
-  const scrollRef = useRef<ScrollBoxRenderable | null>(null);
+  const internalScrollRef = useRef<ScrollBoxRenderable | null>(null);
+  const scrollRef = scrollBoxRef ?? internalScrollRef;
   const [showAllImages, setShowAllImages] = useState(false);
   const spinner = SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length];
 
@@ -136,7 +149,7 @@ export function ReadmePane({
     } catch {
       /* ignore */
     }
-  }, [repo?.fullName]);
+  }, [repo?.fullName, scrollRef]);
 
   const parsed = useMemo(() => {
     if (!repo || !readme.content) {
@@ -265,6 +278,21 @@ export function ReadmePane({
                 <text fg={THEME.textSoft}>{repo.description.trim()}</text>
               ) : null}
 
+              {topics.length > 0 && (
+                <box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
+                  {topics.slice(0, 10).map((slug) => (
+                    <box
+                      key={slug}
+                      paddingX={1}
+                      backgroundColor={THEME.purpleSoft}
+                      onMouseDown={() => onSelectTopic?.(slug)}
+                    >
+                      <text fg={THEME.purple}>#{slug}</text>
+                    </box>
+                  ))}
+                </box>
+              )}
+
               <box flexDirection="row" justifyContent="space-between" marginTop={1} gap={1}>
                 <box flexDirection="row" gap={1}>
                   {repo.url && (
@@ -278,11 +306,30 @@ export function ReadmePane({
                       </text>
                     </box>
                   )}
-                  <box paddingX={1} backgroundColor={THEME.greenSoft} onMouseDown={onDownload}>
-                    <text fg={THEME.green}>
-                      <strong>d Clone</strong>
-                    </text>
-                  </box>
+                  {onToggleStar && (
+                    <box
+                      paddingX={1}
+                      backgroundColor={THEME.surfaceAlt}
+                      onMouseDown={onToggleStar}
+                    >
+                      <text fg={isStarred ? THEME.yellow : THEME.muted}>
+                        {isStarred ? <strong>★ Starred</strong> : 's Star'}
+                      </text>
+                    </box>
+                  )}
+                  {isCloned ? (
+                    <box paddingX={1} backgroundColor={THEME.greenSoft}>
+                      <text fg={THEME.green}>
+                        <strong>✓ Cloned</strong>
+                      </text>
+                    </box>
+                  ) : (
+                    <box paddingX={1} backgroundColor={THEME.greenSoft} onMouseDown={onDownload}>
+                      <text fg={THEME.green}>
+                        <strong>d Clone</strong>
+                      </text>
+                    </box>
+                  )}
                 </box>
 
                 {parsed.totalRasterImages > 0 && (

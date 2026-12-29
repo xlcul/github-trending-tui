@@ -225,8 +225,22 @@ test('j/k and arrow keys move the selection and clamp at both ends', () => {
   assert.equal(press(state, '', { name: 'up' }).state.selected, 1);
   assert.equal(press(state, 'K').state.selected, 1);
   assert.equal(press(readyState(5, { selected: 0 }), 'k').state.selected, 0);
-  assert.equal(press(readyState(5, { selected: 4 }), 'j').state.selected, 4);
+  const exhausted = readyState(5, { selected: 4 });
+  exhausted.cache.daily.exhausted = true;
+  assert.equal(press(exhausted, 'j').state.selected, 4);
   assert.equal(press(state, 'x').action, null);
+});
+
+test('pressing down or j on the last loaded trending item automatically fetches more', () => {
+  const state = readyState(5, { selected: 4 });
+  const down = press(state, '', { name: 'down' });
+  assert.equal(down.action?.type, 'fetch-more');
+  assert.equal(down.action?.period, 'daily');
+  assert.equal(down.state.selected, 5);
+  assert.equal(down.state.cache.daily.loadingMore, true);
+
+  // Repeated down while already loading is ignored.
+  assert.equal(press(down.state, 'j').action, null);
 });
 
 test('moving past the last item of a page continues onto the next page', () => {
@@ -518,7 +532,7 @@ test('catalogue view navigates, opens folders, updates, opens browser and refres
   assert.deepEqual(press(state, '', { name: 'return' }).action, { type: 'open-folder', entry: entries[1] });
   assert.deepEqual(press(state, 'o').action, { type: 'open-folder', entry: entries[1] });
   assert.deepEqual(press(state, 'u').action, { type: 'update', entry: entries[1] });
-  assert.deepEqual(press(state, 'U').action, { type: 'update', entry: entries[1] });
+  assert.equal(press(state, 'U').action?.type, 'update-all');
   assert.deepEqual(press(state, 'b').action, {
     type: 'open',
     url: entries[1].url,
@@ -1188,8 +1202,8 @@ function topicReadyState({
   return { ...state, selected };
 }
 
-test('s opens the topic prompt, validates the tag and requests a topic fetch', () => {
-  let result = press(readyState(3), 's');
+test('/ or S opens the topic prompt, validates the tag and requests a topic fetch', () => {
+  let result = press(readyState(3), '/');
   assert.equal(result.action, null);
   assert.deepEqual(result.state.prompt, { type: 'topic', value: '', error: null });
   let state = result.state;
@@ -1224,11 +1238,13 @@ test('s opens the topic prompt, validates the tag and requests a topic fetch', (
     type: 'fetch-topic',
     slug: 'ai-agents',
     query: '#AI Agents',
+    sort: 'rising',
     force: false,
   });
   assert.equal(submitted.state.topic.active, true);
   assert.equal(submitted.state.topic.slug, 'ai-agents');
   assert.equal(submitted.state.topic.query, '#AI Agents');
+  assert.equal(submitted.state.topic.sort, 'rising');
   assert.equal(submitted.state.topic.loading, false);
   assert.deepEqual(submitted.state.topic.items, []);
   assert.equal(submitted.state.selected, 0);
@@ -1249,6 +1265,7 @@ test('topic fetch lifecycle helpers update only the matching topic', () => {
     active: false,
     slug: '',
     query: '',
+    sort: 'rising',
     items: [],
     fetchedAt: null,
     loading: false,
@@ -1435,23 +1452,44 @@ test('topic mode drives navigation, download, refresh, prompt prefill and period
     type: 'fetch-topic',
     slug: 'ai',
     query: '#AI',
+    sort: 'rising',
     force: true,
   });
-  const prompt = press(base, 's');
+  const starred = press(base, 's');
+  assert.equal(starred.action?.type, 'toggle-star');
+  assert.equal(starred.action?.repo, items[2]);
+
+  const prompt = press(base, '/');
   assert.equal(prompt.action, null);
   assert.deepEqual(prompt.state.prompt, { type: 'topic', value: '#AI', error: null });
 
-  // Picking a period leaves the topic and requests the normal list.
-  const weekly = press(base, '2');
-  assert.equal(weekly.state.period, 'weekly');
-  assert.equal(weekly.state.selected, 0);
-  assert.equal(weekly.state.topic.active, false);
-  assert.deepEqual(weekly.action, { type: 'fetch', period: 'weekly', force: false });
+  // 1/2/3 and t switch between Rising, Active, and All-Time topic sorts while staying in Topic mode.
+  const active = press(base, '2');
+  assert.equal(active.state.topic.active, true);
+  assert.equal(active.state.topic.sort, 'active');
+  assert.equal(active.state.selected, 0);
+  assert.deepEqual(active.action, {
+    type: 'fetch-topic',
+    slug: 'ai',
+    query: '#AI',
+    sort: 'active',
+    force: true,
+  });
 
   const cycled = press(base, 't');
-  assert.equal(cycled.state.period, 'weekly');
-  assert.equal(cycled.state.topic.active, false);
-  assert.deepEqual(cycled.action, { type: 'fetch', period: 'weekly', force: false });
+  assert.equal(cycled.state.topic.active, true);
+  assert.equal(cycled.state.topic.sort, 'active');
+  const allTime = press(cycled.state, 't');
+  assert.equal(allTime.state.topic.sort, 'stars');
+  assert.deepEqual(allTime.action, {
+    type: 'fetch-topic',
+    slug: 'ai',
+    query: '#AI',
+    sort: 'stars',
+    force: true,
+  });
+  const wrapped = press(allTime.state, 't');
+  assert.equal(wrapped.state.topic.sort, 'rising');
 
   // Esc leaves the topic without quitting; a second Esc from Trending quits.
   const left = press(base, '', { name: 'escape' });
@@ -1459,8 +1497,8 @@ test('topic mode drives navigation, download, refresh, prompt prefill and period
   assert.equal(left.state.topic.active, false);
   assert.deepEqual(press(left.state, '', { name: 'escape' }).action, { type: 'quit' });
 
-  // Other period keys and the help shortcut still work while a topic is active.
-  assert.equal(press({ ...base, period: 'weekly' }, '1').state.period, 'daily');
+  // 1 jumps back to rising sort and ? still opens help while a topic is active.
+  assert.equal(press(allTime.state, '1').state.topic.sort, 'rising');
   assert.equal(press(base, '?').state.helpOpen, true);
 });
 
@@ -1687,6 +1725,7 @@ test('topic paging past the last loaded page requests the next two topic pages',
     type: 'fetch-more-topic',
     slug: 'ai',
     query: '#AI',
+    sort: 'rising',
     pages: [2, 3],
   });
 
@@ -1728,4 +1767,26 @@ test('topic paging past the last loaded page requests the next two topic pages',
   const atEnd = press(endState, 'l');
   assert.equal(atEnd.action, null);
   assert.equal(atEnd.state, endState);
+});
+
+test('Shift+U in Catalogue Downloaded list queues updates for all available downloaded repos', () => {
+  const entries = [
+    { id: 'acme/one', owner: 'acme', name: 'one', fullName: 'acme/one', url: 'https://github.com/acme/one', available: true, downloadedAt: 100, starred: false },
+    { id: 'acme/two', owner: 'acme', name: 'two', fullName: 'acme/two', url: 'https://github.com/acme/two', available: false, downloadedAt: 200, starred: false },
+    { id: 'acme/three', owner: 'acme', name: 'three', fullName: 'acme/three', url: 'https://github.com/acme/three', available: true, downloadedAt: 300, starred: true },
+    { id: 'acme/star-only', owner: 'acme', name: 'star-only', fullName: 'acme/star-only', url: 'https://github.com/acme/star-only', available: false, downloadedAt: null, starred: true },
+  ];
+  const state = { ...createState({ catalogue: entries }), view: 'catalogue', catalogueTab: 'downloaded' };
+
+  const res = press(state, 'U');
+  assert.equal(res.action?.type, 'update-all');
+  assert.deepEqual(
+    res.action.entries.map((e) => e.id),
+    ['acme/three', 'acme/one'],
+  );
+
+  // On Starred tab, Shift+U points user back to Downloaded (1).
+  const onStarred = press({ ...state, catalogueTab: 'starred' }, 'U');
+  assert.equal(onStarred.action?.type, 'notice');
+  assert.match(onStarred.action.text, /Downloaded/);
 });

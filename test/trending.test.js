@@ -16,6 +16,8 @@ import {
   fetchTrendingMore,
   parseTopicHtml,
   fetchTopic,
+  parseRepoTopicsHtml,
+  fetchRepoTopics,
   TOPIC_PAGE_SIZE,
   TRENDING_LANGUAGES,
   TRENDING_MORE_LANGUAGES,
@@ -315,15 +317,16 @@ test('parseTopicHtml extracts repositories, stars, language and topics', () => {
   assert.deepEqual(parseTopicHtml('<html>nothing</html>', 'ai'), []);
 });
 
-test('fetchTopic requests the normalized topic URL and reports exhaustion', async () => {
+test('fetchTopic requests the normalized topic URL and supports rising, active, and stars sorts', async () => {
   const calls = [];
   const fetchImpl = async (url) => {
     calls.push(url);
     return new Response(topicPage(TOPIC_PAGE_SIZE), { status: 200 });
   };
-  const result = await fetchTopic({ tag: '#AI Agents', fetchImpl });
-  assert.equal(calls[0], 'https://github.com/topics/ai-agents');
+  const result = await fetchTopic({ tag: '#AI Agents', sort: 'stars', fetchImpl });
+  assert.equal(calls[0], 'https://github.com/topics/ai-agents?o=desc&s=stars');
   assert.equal(result.slug, 'ai-agents');
+  assert.equal(result.sort, 'stars');
   assert.equal(result.page, 1);
   assert.equal(result.exhausted, false, 'a full page of 20 may have more pages');
   assert.equal(result.items.length, TOPIC_PAGE_SIZE);
@@ -332,12 +335,66 @@ test('fetchTopic requests the normalized topic URL and reports exhaustion', asyn
   assert.equal(typeof result.fetchedAt, 'number');
   assert.equal(result.url, calls[0]);
 
-  // A short page marks the topic as exhausted.
-  const short = await fetchTopic({
+  // Active mode uses ?o=desc&s=updated.
+  const activeCalls = [];
+  const active = await fetchTopic({
     tag: 'ai',
-    fetchImpl: async () => new Response(topicPage(4), { status: 200 }),
+    sort: 'active',
+    fetchImpl: async (url) => {
+      activeCalls.push(url);
+      return new Response(topicPage(4), { status: 200 });
+    },
   });
-  assert.equal(short.exhausted, true);
+  assert.equal(activeCalls[0], 'https://github.com/topics/ai?o=desc&s=updated');
+  assert.equal(active.sort, 'active');
+  assert.equal(active.exhausted, true);
+
+  // Rising mode queries GitHub Search API (recent created sorted by stars) and falls back to s=updated on 403.
+  const risingApi = await fetchTopic({
+    tag: 'ai',
+    sort: 'rising',
+    fetchImpl: async (url) => {
+      assert.ok(String(url).startsWith('https://api.github.com/search/repositories?'));
+      assert.ok(String(url).includes('topic%3Aai'));
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              owner: { login: 'newco' },
+              name: 'hot-ai',
+              full_name: 'newco/hot-ai',
+              html_url: 'https://github.com/newco/hot-ai',
+              description: 'Brand new AI tool',
+              language: 'Rust',
+              stargazers_count: 1800,
+              forks_count: 90,
+              topics: ['ai'],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    },
+  });
+  assert.equal(risingApi.sort, 'rising');
+  assert.equal(risingApi.items[0].fullName, 'newco/hot-ai');
+  assert.equal(risingApi.items[0].stars, 1800);
+
+  const fallbackCalls = [];
+  const risingFallback = await fetchTopic({
+    tag: 'ai',
+    sort: 'rising',
+    fetchImpl: async (url) => {
+      fallbackCalls.push(url);
+      if (String(url).includes('api.github.com')) {
+        return new Response('rate limited', { status: 403 });
+      }
+      return new Response(topicPage(3), { status: 200 });
+    },
+  });
+  assert.equal(fallbackCalls.length, 2);
+  assert.equal(fallbackCalls[1], 'https://github.com/topics/ai?o=desc&s=updated');
+  assert.equal(risingFallback.items.length, 3);
 });
 
 test('fetchTopic pages with ?page=N and treats past-the-end pages as exhausted', async () => {
@@ -349,33 +406,33 @@ test('fetchTopic pages with ?page=N and treats past-the-end pages as exhausted',
     if (url.includes('page=4')) return new Response('<html>nothing</html>', { status: 200 });
     return new Response(topicPage(20), { status: 200 });
   };
-  const page2 = await fetchTopic({ tag: 'ai', page: 2, fetchImpl });
-  assert.equal(calls[0], 'https://github.com/topics/ai?page=2');
+  const page2 = await fetchTopic({ tag: 'ai', sort: 'stars', page: 2, fetchImpl });
+  assert.equal(calls[0], 'https://github.com/topics/ai?o=desc&s=stars&page=2');
   assert.equal(page2.page, 2);
   assert.equal(page2.items.length, 3);
   assert.equal(page2.items[0].fullName, 'topic-owner/repo-21');
   assert.equal(page2.exhausted, true);
 
-  const missing = await fetchTopic({ tag: 'ai', page: 3, fetchImpl });
+  const missing = await fetchTopic({ tag: 'ai', sort: 'stars', page: 3, fetchImpl });
   assert.equal(missing.page, 3);
   assert.deepEqual(missing.items, []);
   assert.equal(missing.exhausted, true, 'GitHub answers 404 beyond the last page');
 
-  const blank = await fetchTopic({ tag: 'ai', page: 4, fetchImpl });
+  const blank = await fetchTopic({ tag: 'ai', sort: 'stars', page: 4, fetchImpl });
   assert.deepEqual(blank.items, []);
   assert.equal(blank.exhausted, true);
 
   // Page 1 still fails loudly when the topic does not exist or is empty.
   await assert.rejects(
-    fetchTopic({ tag: 'missing', fetchImpl: async () => new Response('nope', { status: 404 }) }),
+    fetchTopic({ tag: 'missing', sort: 'stars', fetchImpl: async () => new Response('nope', { status: 404 }) }),
     /#missing.*not found \(HTTP 404\)/,
   );
   await assert.rejects(
-    fetchTopic({ tag: 'ai', fetchImpl: async () => new Response('<html>empty</html>', { status: 200 }) }),
+    fetchTopic({ tag: 'ai', sort: 'stars', fetchImpl: async () => new Response('<html>empty</html>', { status: 200 }) }),
     /no repositories for #ai/i,
   );
-  await assert.rejects(fetchTopic({ tag: '   ', fetchImpl }), RangeError);
-  await assert.rejects(fetchTopic({ tag: 'ai', page: 2, fetchImpl: async () => new Response('x', { status: 503 }) }), /HTTP 503/);
+  await assert.rejects(fetchTopic({ tag: '   ', sort: 'stars', fetchImpl }), RangeError);
+  await assert.rejects(fetchTopic({ tag: 'ai', sort: 'stars', page: 2, fetchImpl: async () => new Response('x', { status: 503 }) }), /HTTP 503/);
 });
 
 /* -------------------------------------------------------------------------- */
@@ -540,4 +597,38 @@ test('fetchTrendingMore tolerates partial failures and caps the batch size', asy
     fetchTrendingMore({ since: 'yearly', languages: ['python'], fetchImpl }),
     RangeError,
   );
+});
+
+test('parseRepoTopicsHtml and fetchRepoTopics extract GitHub About topics with HTML fallback', async () => {
+  const html = `
+    <div class="BorderGrid-cell">
+      <a class="topic-tag topic-tag-link" href="/topics/ai-agents">ai-agents</a>
+      <a class="topic-tag topic-tag-link" href="/topics/terminal">terminal</a>
+      <a href="/topics/cli" class="topic-tag">cli</a>
+    </div>
+  `;
+  assert.deepEqual(parseRepoTopicsHtml(html), ['ai-agents', 'terminal']);
+
+  const apiTopics = await fetchRepoTopics({
+    owner: 'acme',
+    repo: 'horizon',
+    fetchImpl: async (url) => {
+      assert.equal(url, 'https://api.github.com/repos/acme/horizon/topics');
+      return new Response(JSON.stringify({ names: ['ai', 'tui', 'opentui'] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+  assert.deepEqual(apiTopics, ['ai', 'tui', 'opentui']);
+
+  const fallbackTopics = await fetchRepoTopics({
+    owner: 'acme',
+    repo: 'horizon',
+    fetchImpl: async (url) => {
+      if (String(url).includes('api.github.com')) return new Response('rate limit', { status: 403 });
+      return new Response(html, { status: 200 });
+    },
+  });
+  assert.deepEqual(fallbackTopics, ['ai-agents', 'terminal']);
 });

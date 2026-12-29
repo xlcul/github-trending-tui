@@ -1,5 +1,11 @@
 import React from 'react';
-import { PERIODS, PERIOD_META } from '../trending.js';
+import {
+  PERIODS,
+  PERIOD_META,
+  TOPIC_SORTS,
+  TOPIC_SORT_META,
+  DEFAULT_TOPIC_SORT,
+} from '../trending.js';
 import { catalogueSortLabel } from '../state.js';
 import { THEME } from './theme.ts';
 
@@ -12,13 +18,18 @@ const VIEW_TABS = [
 export interface HeaderProps {
   view: string;
   period: string;
-  topic: { active?: boolean; slug?: string } | null;
+  topic: { active?: boolean; slug?: string; sort?: string } | null;
   catalogueQuery: string;
   catalogueSort: string;
+  catalogueTab: 'downloaded' | 'starred';
+  downloadedCount: number;
+  starredCount: number;
   activeJobCount: number;
   width: number;
   onSelectView: (view: 'trending' | 'catalogue' | 'downloads') => void;
   onSelectPeriod: (period: 'daily' | 'weekly' | 'monthly') => void;
+  onSelectTopicSort: (sort: 'rising' | 'active' | 'stars') => void;
+  onSelectCatalogueTab: (tab: 'downloaded' | 'starred') => void;
   onClearTopic: () => void;
 }
 
@@ -28,14 +39,20 @@ export function Header({
   topic,
   catalogueQuery,
   catalogueSort,
+  catalogueTab,
+  downloadedCount,
+  starredCount,
   activeJobCount,
   width,
   onSelectView,
   onSelectPeriod,
+  onSelectTopicSort,
+  onSelectCatalogueTab,
   onClearTopic,
 }: HeaderProps) {
-  const compact = width < 96;
+  const compact = width < 102;
   const topicActive = view === 'trending' && Boolean(topic?.active);
+  const topicSort = topic?.sort || DEFAULT_TOPIC_SORT;
   const query = String(catalogueQuery ?? '').trim();
 
   return (
@@ -82,7 +99,7 @@ export function Header({
         </box>
       </box>
 
-      {/* Right: Period segmented control / Topic pill / Catalogue filter & sort */}
+      {/* Right: Period pills / Topic chip + sort pills / Catalogue Downloaded|Starred + sort */}
       <box flexDirection="row" alignItems="center" gap={1} justifyContent="flex-end">
         {view === 'trending' && !topicActive && (
           <box flexDirection="row" gap={0} backgroundColor={THEME.bg}>
@@ -106,22 +123,70 @@ export function Header({
         )}
 
         {topicActive && (
-          <box
-            flexDirection="row"
-            gap={1}
-            paddingX={1}
-            backgroundColor={THEME.blueSoft}
-            onMouseDown={onClearTopic}
-          >
-            <text fg={THEME.blue}>
-              <strong>#{topic?.slug}</strong>
-              <span fg={THEME.muted}> ×</span>
-            </text>
+          <box flexDirection="row" alignItems="center" gap={1}>
+            <box
+              paddingX={1}
+              backgroundColor={THEME.blueSoft}
+              onMouseDown={onClearTopic}
+            >
+              <text fg={THEME.blue}>
+                <strong>#{topic?.slug}</strong>
+                <span fg={THEME.muted}> ×</span>
+              </text>
+            </box>
+
+            <box flexDirection="row" gap={0} backgroundColor={THEME.bg}>
+              {TOPIC_SORTS.map((id: string) => {
+                const active = id === topicSort;
+                const label = TOPIC_SORT_META[id as keyof typeof TOPIC_SORT_META]?.label ?? id;
+                return (
+                  <box
+                    key={id}
+                    paddingX={1}
+                    backgroundColor={active ? THEME.greenSoft : undefined}
+                    onMouseDown={() => onSelectTopicSort(id as 'rising' | 'active' | 'stars')}
+                  >
+                    <text fg={active ? THEME.green : THEME.subtle}>
+                      {active ? <strong>{label}</strong> : label}
+                    </text>
+                  </box>
+                );
+              })}
+            </box>
           </box>
         )}
 
         {view === 'catalogue' && (
-          <box flexDirection="row" gap={1}>
+          <box flexDirection="row" alignItems="center" gap={1}>
+            <box flexDirection="row" gap={0} backgroundColor={THEME.bg}>
+              <box
+                paddingX={1}
+                backgroundColor={catalogueTab === 'downloaded' ? THEME.purpleSoft : undefined}
+                onMouseDown={() => onSelectCatalogueTab('downloaded')}
+              >
+                <text fg={catalogueTab === 'downloaded' ? THEME.purple : THEME.subtle}>
+                  {catalogueTab === 'downloaded' ? (
+                    <strong>Downloaded ({downloadedCount})</strong>
+                  ) : (
+                    `Downloaded (${downloadedCount})`
+                  )}
+                </text>
+              </box>
+              <box
+                paddingX={1}
+                backgroundColor={catalogueTab === 'starred' ? THEME.surfaceAlt : undefined}
+                onMouseDown={() => onSelectCatalogueTab('starred')}
+              >
+                <text fg={catalogueTab === 'starred' ? THEME.yellow : THEME.subtle}>
+                  {catalogueTab === 'starred' ? (
+                    <strong>★ Starred ({starredCount})</strong>
+                  ) : (
+                    `★ Starred (${starredCount})`
+                  )}
+                </text>
+              </box>
+            </box>
+
             {query ? (
               <box paddingX={1} backgroundColor={THEME.blueSoft}>
                 <text fg={THEME.blue}>
