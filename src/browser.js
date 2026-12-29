@@ -108,12 +108,12 @@ export function resolveZen({
   return null;
 }
 
-function spawnDetached(spawnImpl, command, args, { onError } = {}) {
+function spawnDetached(spawnImpl, command, args, { onError, windowsHide = true } = {}) {
   try {
     const child = spawnImpl(command, args, {
       detached: true,
       stdio: 'ignore',
-      windowsHide: true,
+      windowsHide,
       shell: false,
     });
     child.on?.('error', (err) => {
@@ -181,18 +181,38 @@ export function openUrl(url, options = {}) {
  * Open a local folder in the operating system's file manager (Explorer on
  * Windows, Finder on macOS, the default file manager on Linux).
  */
+export function resolveExplorer({
+  env = process.env,
+  exists = existsSync,
+} = {}) {
+  const roots = [env.SystemRoot, env.windir, env.WINDIR].filter(Boolean);
+  for (const root of roots) {
+    const candidate = path.win32.join(root, 'explorer.exe');
+    if (exists(candidate)) return candidate;
+  }
+  return 'explorer.exe';
+}
+
 export function openFolderInExplorer(folderPath, options = {}) {
   const {
     platform = process.platform,
     spawnImpl = spawn,
     onError,
     exists = existsSync,
+    env = process.env,
   } = options;
   if (!folderPath || !exists(folderPath)) {
     return { ok: false, error: `Folder not found: ${folderPath || '(none)'}` };
   }
   if (platform === 'win32') {
-    return spawnDetached(spawnImpl, 'explorer.exe', [folderPath], { onError });
+    // Explorer is a GUI process: launch the absolute %SystemRoot% executable
+    // with a normalized path and without CREATE_NO_WINDOW, which can keep the
+    // new window from appearing on some Windows builds.
+    const explorer = resolveExplorer({ env, exists });
+    return spawnDetached(spawnImpl, explorer, [path.win32.normalize(folderPath)], {
+      onError,
+      windowsHide: false,
+    });
   }
   if (platform === 'darwin') {
     return spawnDetached(spawnImpl, 'open', [folderPath], { onError });

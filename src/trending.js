@@ -14,6 +14,21 @@ export const PERIOD_META = {
 };
 
 export const TRENDING_URL = 'https://github.com/trending';
+export const TOPIC_URL = 'https://github.com/topics';
+
+/** Normalise a user-typed tag/topic into a GitHub topics slug. */
+export function normalizeTopicSlug(input) {
+  return String(input ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^#+/, '')
+    .replace(/\s+/g, '-')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 50)
+    .replace(/[-.]+$/g, '');
+}
 
 export class TrendingError extends Error {
   constructor(message, options = {}) {
@@ -191,25 +206,10 @@ function httpErrorMessage(status) {
 }
 
 /**
- * Fetch and parse the trending page.
- *
- * @param {object} [options]
- * @param {'daily'|'weekly'|'monthly'} [options.since]
- * @param {typeof fetch} [options.fetchImpl]
- * @param {AbortSignal} [options.signal]
- * @param {number} [options.timeoutMs]
+ * Fetch a GitHub HTML page with the shared timeout/abort/network handling.
+ * Returns the raw Response (so callers can map HTTP errors) and its text.
  */
-export async function fetchTrending({
-  since = 'daily',
-  fetchImpl = fetch,
-  signal,
-  timeoutMs = 20000,
-} = {}) {
-  if (!PERIODS.includes(since)) {
-    throw new RangeError(`Unknown period "${since}"`);
-  }
-
-  const url = `${TRENDING_URL}?since=${since}`;
+async function fetchHtmlPage(url, { fetchImpl = fetch, signal, timeoutMs = 20000 } = {}) {
   const controller = new AbortController();
   let timedOut = false;
 
@@ -252,30 +252,336 @@ export async function fetchTrending({
       );
     }
 
-    if (!response.ok) {
-      throw new TrendingError(httpErrorMessage(response.status));
+    let html = '';
+    if (response.ok) {
+      try {
+        html = await response.text();
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        throw new TrendingError('The connection closed while reading GitHub\'s response.', {
+          cause: err,
+        });
+      }
     }
-
-    let html;
-    try {
-      html = await response.text();
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      throw new TrendingError('The connection closed while reading GitHub\'s response.', {
-        cause: err,
-      });
-    }
-
-    const items = parseTrendingHtml(html, since);
-    if (items.length === 0) {
-      throw new TrendingError(
-        'GitHub returned a page with no trending repositories. Its layout may have changed.',
-      );
-    }
-
-    return { items, fetchedAt: Date.now(), url };
+    return { response, html };
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
+}
+
+/**
+ * Fetch and parse the trending page.
+ *
+ * @param {object} [options]
+ * @param {'daily'|'weekly'|'monthly'} [options.since]
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {AbortSignal} [options.signal]
+ * @param {number} [options.timeoutMs]
+ */
+export async function fetchTrending({
+  since = 'daily',
+  fetchImpl = fetch,
+  signal,
+  timeoutMs = 20000,
+} = {}) {
+  if (!PERIODS.includes(since)) {
+    throw new RangeError(`Unknown period "${since}"`);
+  }
+
+  const url = `${TRENDING_URL}?since=${since}`;
+  const { response, html } = await fetchHtmlPage(url, { fetchImpl, signal, timeoutMs });
+  if (!response.ok) {
+    throw new TrendingError(httpErrorMessage(response.status));
+  }
+
+  const items = parseTrendingHtml(html, since);
+  if (items.length === 0) {
+    throw new TrendingError(
+      'GitHub returned a page with no trending repositories. Its layout may have changed.',
+    );
+  }
+  return { items, fetchedAt: Date.now(), url };
+}
+
+/**
+ * Extra trending pages beyond the main list.
+ *
+ * The main GitHub Trending page has no pagination, but it accepts a language
+ * filter and every language page lists more trending repositories in the same
+ * HTML shape. Fetching a few language pages gives us a batch of extra entries
+ * for the requested period. Popular languages come first; each batch moves on
+ * to the next unused languages.
+ */
+export const TRENDING_LANGUAGES = [
+  'python',
+  'typescript',
+  'javascript',
+  'go',
+  'rust',
+  'java',
+  'c++',
+  'c#',
+  'php',
+  'ruby',
+  'swift',
+  'kotlin',
+  'shell',
+  'c',
+  'html',
+  'css',
+  'vue',
+  'dart',
+  'jupyter-notebook',
+  'svelte',
+  'astro',
+  'zig',
+  'lua',
+  'scala',
+  'elixir',
+  'haskell',
+  'r',
+  'julia',
+  'objective-c',
+  'perl',
+  'clojure',
+  'ocaml',
+];
+
+/** Number of language pages fetched per batch (each yields roughly 10-20 items). */
+export const TRENDING_MORE_LANGUAGES = 3;
+/** Upper bound on new entries appended by one lazy-load batch. */
+export const TRENDING_MORE_MAX_ENTRIES = 50;
+/** How many language batches the app tries before giving up on an empty result. */
+export const TRENDING_MORE_MAX_BATCHES = 3;
+/** Repositories per GitHub topic page. */
+export const TOPIC_PAGE_SIZE = 20;
+
+/** Next languages to fetch for a period, skipping the ones already retrieved. */
+export function nextTrendingLanguages(fetched = [], count = TRENDING_MORE_LANGUAGES) {
+  const used = new Set(
+    (Array.isArray(fetched) ? fetched : []).map((language) => String(language).toLowerCase()),
+  );
+  const wanted = Math.max(0, Math.floor(Number(count) || 0));
+  return TRENDING_LANGUAGES.filter((language) => !used.has(language)).slice(0, wanted);
+}
+
+export function trendingLanguageUrl(since, language) {
+  return `${TRENDING_URL}/${encodeURIComponent(language)}?since=${since}`;
+}
+
+/**
+ * Fetch extra trending repositories from language-filtered trending pages.
+ *
+ * @param {object} [options]
+ * @param {'daily'|'weekly'|'monthly'} [options.since]
+ * @param {string[]} [options.languages]  language pages to fetch
+ * @param {string[]} [options.exclude]    full names already shown (case-insensitive)
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {AbortSignal} [options.signal]
+ * @param {number} [options.timeoutMs]
+ * @param {number} [options.limit]
+ * @returns {Promise<{items: object[], languages: string[], fetchedAt: number}>}
+ */
+export async function fetchTrendingMore({
+  since = 'daily',
+  languages = [],
+  exclude = [],
+  fetchImpl = fetch,
+  signal,
+  timeoutMs = 20000,
+  limit = TRENDING_MORE_MAX_ENTRIES,
+} = {}) {
+  if (!PERIODS.includes(since)) {
+    throw new RangeError(`Unknown period "${since}"`);
+  }
+  const wanted = [
+    ...new Set(
+      (Array.isArray(languages) ? languages : [])
+        .map((language) => String(language).toLowerCase())
+        .filter((language) => TRENDING_LANGUAGES.includes(language)),
+    ),
+  ];
+  if (wanted.length === 0) {
+    return { items: [], languages: [], fetchedAt: Date.now() };
+  }
+
+  const settled = await Promise.allSettled(
+    wanted.map(async (language) => {
+      const url = trendingLanguageUrl(since, language);
+      const { response, html } = await fetchHtmlPage(url, { fetchImpl, signal, timeoutMs });
+      if (!response.ok) throw new TrendingError(httpErrorMessage(response.status));
+      return { language, items: parseTrendingHtml(html, since) };
+    }),
+  );
+
+  const fetched = [];
+  const rejected = [];
+  const seen = new Set(
+    (Array.isArray(exclude) ? exclude : []).map((name) => String(name).toLowerCase()),
+  );
+  const merged = [];
+  for (const outcome of settled) {
+    if (outcome.status === 'rejected') {
+      rejected.push(outcome.reason);
+      continue;
+    }
+    const { language, items } = outcome.value;
+    fetched.push(language);
+    for (const item of items) {
+      const key = String(item.fullName || '').toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  if (fetched.length === 0 && rejected.length > 0) {
+    throw rejected[0];
+  }
+
+  // Rank the extension by stars gained in the chosen period, then by total stars.
+  const score = (value) => (Number.isFinite(value) ? value : -1);
+  merged.sort((a, b) => {
+    if (score(b.periodStars) !== score(a.periodStars)) {
+      return score(b.periodStars) - score(a.periodStars);
+    }
+    if (score(b.stars) !== score(a.stars)) {
+      return score(b.stars) - score(a.stars);
+    }
+    return String(a.fullName).localeCompare(String(b.fullName), 'en', { sensitivity: 'base' });
+  });
+  const capped = Math.max(0, Math.floor(Number(limit) || 0));
+  const items = merged.slice(0, capped).map((item, index) => ({ ...item, rank: index + 1 }));
+  return { items, languages: fetched, fetchedAt: Date.now() };
+}
+
+/**
+ * Parse a GitHub topic page (https://github.com/topics/<tag>) into the same
+ * repository shape as trending items. Topic cards show stars and language but
+ * no forks or period gain, so those stay null.
+ *
+ * @param {string} html
+ * @param {string} [slug]
+ */
+export function parseTopicHtml(html, slug = '') {
+  const articleRe = /<article\b[^>]*>([\s\S]*?)<\/article>/gi;
+  const repos = [];
+  let match;
+  while ((match = articleRe.exec(String(html))) !== null) {
+    const article = match[1];
+    const heading = article.match(/<h3\b[^>]*>([\s\S]*?)<\/h3>/i);
+    if (!heading) continue;
+    const repoLink = heading[1].match(
+      /<a\b[^>]*href="(?:https?:\/\/github\.com)?\/([^"/?#]+)\/([^"/?#]+)"/i,
+    );
+    if (!repoLink) continue;
+    const owner = decodeEntities(safeDecode(repoLink[1]));
+    const name = decodeEntities(safeDecode(repoLink[2]));
+    if (!owner || !name) continue;
+
+    const descMatch = article.match(/<p\b[^>]*>([\s\S]*?)<\/p>/i);
+    const description = descMatch ? cleanText(descMatch[1]) : '';
+
+    const starTag = article.match(/<span\b[^>]*\bid="repo-stars-counter-star"[^>]*>/i);
+    const starTagText = starTag ? starTag[0] : '';
+    const titleMatch = starTagText.match(/\btitle="([^"]*)"/i);
+    const ariaMatch = starTagText.match(/\baria-label="([^"]*)"/i);
+    const stars = titleMatch
+      ? parseCount(decodeEntities(titleMatch[1]))
+      : ariaMatch
+        ? parseCount(decodeEntities(ariaMatch[1]))
+        : null;
+
+    const langMatch = article.match(/itemprop="programmingLanguage"[^>]*>([^<]+)</i);
+    const topics = [];
+    for (const tagMatch of article.matchAll(/href="\/topics\/([^"#?]+)"/g)) {
+      const tag = decodeEntities(safeDecode(tagMatch[1]));
+      if (tag && !topics.includes(tag)) topics.push(tag);
+    }
+
+    repos.push({
+      rank: repos.length + 1,
+      owner,
+      name,
+      fullName: `${owner}/${name}`,
+      url: `https://github.com/${owner}/${name}`,
+      description,
+      language: langMatch ? cleanText(langMatch[1]) : null,
+      languageColor: langMatch ? firstHexColor(article) : null,
+      stars,
+      forks: null,
+      periodStars: null,
+      periodWord: 'stars',
+      topic: slug || null,
+      topics,
+    });
+  }
+  return repos;
+}
+
+/**
+ * Fetch and parse a GitHub topic page ("search by tag").
+ *
+ * @param {object} options
+ * @param {string} options.tag
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {AbortSignal} [options.signal]
+ * @param {number} [options.timeoutMs]
+ */
+export async function fetchTopic({
+  tag,
+  page = 1,
+  fetchImpl = fetch,
+  signal,
+  timeoutMs = 20000,
+} = {}) {
+  const slug = normalizeTopicSlug(tag);
+  if (!slug) throw new RangeError(`Unknown tag "${tag}"`);
+
+  const pageNumber = Math.max(1, Math.floor(Number(page) || 1));
+  const baseUrl = `${TOPIC_URL}/${encodeURIComponent(slug)}`;
+  const url = pageNumber > 1 ? `${baseUrl}?page=${pageNumber}` : baseUrl;
+  const { response, html } = await fetchHtmlPage(url, { fetchImpl, signal, timeoutMs });
+  if (!response.ok) {
+    if (response.status === 404) {
+      if (pageNumber > 1) {
+        // GitHub answers 404 when paging past the last topic page.
+        return {
+          items: [],
+          fetchedAt: Date.now(),
+          url,
+          slug,
+          page: pageNumber,
+          exhausted: true,
+        };
+      }
+      throw new TrendingError(`GitHub topic "#${slug}" was not found (HTTP 404).`);
+    }
+    throw new TrendingError(httpErrorMessage(response.status));
+  }
+
+  const items = parseTopicHtml(html, slug);
+  if (items.length === 0) {
+    if (pageNumber > 1) {
+      return {
+        items: [],
+        fetchedAt: Date.now(),
+        url,
+        slug,
+        page: pageNumber,
+        exhausted: true,
+      };
+    }
+    throw new TrendingError(
+      `GitHub returned no repositories for #${slug}. The topic may be empty or its page layout changed.`,
+    );
+  }
+  return {
+    items,
+    fetchedAt: Date.now(),
+    url,
+    slug,
+    page: pageNumber,
+    exhausted: items.length < TOPIC_PAGE_SIZE,
+  };
 }

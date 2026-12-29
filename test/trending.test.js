@@ -10,6 +10,15 @@ import {
   parseTrendingHtml,
   fetchTrending,
   TrendingError,
+  normalizeTopicSlug,
+  nextTrendingLanguages,
+  trendingLanguageUrl,
+  fetchTrendingMore,
+  parseTopicHtml,
+  fetchTopic,
+  TOPIC_PAGE_SIZE,
+  TRENDING_LANGUAGES,
+  TRENDING_MORE_LANGUAGES,
 } from '../src/trending.js';
 
 const fixture = readFileSync(
@@ -195,4 +204,340 @@ test('fetchTrending rejects pages without repositories and unknown periods', asy
     /no trending repositories/i,
   );
   await assert.rejects(fetchTrending({ since: 'yearly', fetchImpl: fakeFetch }), RangeError);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Topic search helpers and paging                                             */
+/* -------------------------------------------------------------------------- */
+
+function topicArticle(owner, name, { stars = null, lang = null, color = '#3178c6', desc = '', topics = [] } = {}) {
+  const star =
+    stars == null
+      ? ''
+      : `<span id="repo-stars-counter-star" title="${stars}" aria-label="${stars} users starred this repository">${stars}</span>`;
+  const langHtml = lang
+    ? `<span class="repo-language-color" style="background-color: ${color}"></span><span itemprop="programmingLanguage">${lang}</span>`
+    : '';
+  const topicHtml = topics.map((tag) => `<a href="/topics/${tag}">${tag}</a>`).join('');
+  return `<article class="border rounded color-shadow-small"><h3><a href="/${owner}/${name}">${owner} / ${name}</a></h3><p>${desc}</p>${star}${langHtml}${topicHtml}</article>`;
+}
+
+function topicPage(count, offset = 0, extras = {}) {
+  return `<!doctype html><html><body>${Array.from({ length: count }, (_, index) =>
+    topicArticle('topic-owner', `repo-${offset + index + 1}`, {
+      stars: 1000 + offset + index,
+      lang: 'TypeScript',
+      desc: `Topic description ${offset + index + 1}`,
+      topics: ['ai', 'cli'],
+      ...extras,
+    }),
+  ).join('\n')}</body></html>`;
+}
+
+test('normalizeTopicSlug turns typed tags into GitHub topic slugs', () => {
+  assert.equal(normalizeTopicSlug('AI'), 'ai');
+  assert.equal(normalizeTopicSlug('#Machine Learning'), 'machine-learning');
+  assert.equal(normalizeTopicSlug('  react  '), 'react');
+  assert.equal(normalizeTopicSlug('node.js'), 'node.js');
+  assert.equal(normalizeTopicSlug('asp.net-core'), 'asp.net-core');
+  assert.equal(normalizeTopicSlug('C++'), 'c');
+  assert.equal(normalizeTopicSlug('...ai...'), 'ai');
+  assert.equal(normalizeTopicSlug('a   b---c'), 'a-b-c');
+  assert.equal(normalizeTopicSlug(''), '');
+  assert.equal(normalizeTopicSlug('   '), '');
+  assert.equal(normalizeTopicSlug('🤖'), '');
+  assert.equal(normalizeTopicSlug(undefined), '');
+  // 50-character cap, without a dangling dash left by the cut.
+  const long = `${'a'.repeat(49)}-b`;
+  assert.equal(normalizeTopicSlug(long), 'a'.repeat(49));
+});
+
+test('parseTopicHtml extracts repositories, stars, language and topics', () => {
+  const html = `
+    <div class="topic-box">
+      ${topicArticle('acme', 'widget', {
+        stars: '1,234',
+        lang: 'TypeScript',
+        color: '#3178c6',
+        desc: 'Fast &amp; small <em>widget</em>',
+        topics: ['ai', 'cli', 'ai'],
+      })}
+      ${topicArticle('beta', 'plain')}
+      <article class="no-heading"><p>skip me</p></article>
+    </div>
+  `;
+  const repos = parseTopicHtml(html, 'ai');
+  assert.equal(repos.length, 2);
+
+  const [first, second] = repos;
+  assert.deepEqual(
+    {
+      rank: first.rank,
+      owner: first.owner,
+      name: first.name,
+      fullName: first.fullName,
+      url: first.url,
+      description: first.description,
+      language: first.language,
+      languageColor: first.languageColor,
+      stars: first.stars,
+      forks: first.forks,
+      periodStars: first.periodStars,
+      periodWord: first.periodWord,
+      topic: first.topic,
+      topics: first.topics,
+    },
+    {
+      rank: 1,
+      owner: 'acme',
+      name: 'widget',
+      fullName: 'acme/widget',
+      url: 'https://github.com/acme/widget',
+      description: 'Fast & small widget',
+      language: 'TypeScript',
+      languageColor: '#3178c6',
+      stars: 1234,
+      forks: null,
+      periodStars: null,
+      periodWord: 'stars',
+      topic: 'ai',
+      topics: ['ai', 'cli'],
+    },
+  );
+  assert.equal(second.rank, 2);
+  assert.equal(second.fullName, 'beta/plain');
+  assert.equal(second.description, '');
+  assert.equal(second.language, null);
+  assert.equal(second.languageColor, null);
+  assert.equal(second.stars, null);
+  assert.deepEqual(second.topics, []);
+  assert.equal(second.topic, 'ai');
+  assert.deepEqual(parseTopicHtml('<html>nothing</html>', 'ai'), []);
+});
+
+test('fetchTopic requests the normalized topic URL and reports exhaustion', async () => {
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(url);
+    return new Response(topicPage(TOPIC_PAGE_SIZE), { status: 200 });
+  };
+  const result = await fetchTopic({ tag: '#AI Agents', fetchImpl });
+  assert.equal(calls[0], 'https://github.com/topics/ai-agents');
+  assert.equal(result.slug, 'ai-agents');
+  assert.equal(result.page, 1);
+  assert.equal(result.exhausted, false, 'a full page of 20 may have more pages');
+  assert.equal(result.items.length, TOPIC_PAGE_SIZE);
+  assert.equal(result.items[0].fullName, 'topic-owner/repo-1');
+  assert.equal(result.items[0].topic, 'ai-agents');
+  assert.equal(typeof result.fetchedAt, 'number');
+  assert.equal(result.url, calls[0]);
+
+  // A short page marks the topic as exhausted.
+  const short = await fetchTopic({
+    tag: 'ai',
+    fetchImpl: async () => new Response(topicPage(4), { status: 200 }),
+  });
+  assert.equal(short.exhausted, true);
+});
+
+test('fetchTopic pages with ?page=N and treats past-the-end pages as exhausted', async () => {
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(url);
+    if (url.includes('page=2')) return new Response(topicPage(3, 20), { status: 200 });
+    if (url.includes('page=3')) return new Response('not found', { status: 404 });
+    if (url.includes('page=4')) return new Response('<html>nothing</html>', { status: 200 });
+    return new Response(topicPage(20), { status: 200 });
+  };
+  const page2 = await fetchTopic({ tag: 'ai', page: 2, fetchImpl });
+  assert.equal(calls[0], 'https://github.com/topics/ai?page=2');
+  assert.equal(page2.page, 2);
+  assert.equal(page2.items.length, 3);
+  assert.equal(page2.items[0].fullName, 'topic-owner/repo-21');
+  assert.equal(page2.exhausted, true);
+
+  const missing = await fetchTopic({ tag: 'ai', page: 3, fetchImpl });
+  assert.equal(missing.page, 3);
+  assert.deepEqual(missing.items, []);
+  assert.equal(missing.exhausted, true, 'GitHub answers 404 beyond the last page');
+
+  const blank = await fetchTopic({ tag: 'ai', page: 4, fetchImpl });
+  assert.deepEqual(blank.items, []);
+  assert.equal(blank.exhausted, true);
+
+  // Page 1 still fails loudly when the topic does not exist or is empty.
+  await assert.rejects(
+    fetchTopic({ tag: 'missing', fetchImpl: async () => new Response('nope', { status: 404 }) }),
+    /#missing.*not found \(HTTP 404\)/,
+  );
+  await assert.rejects(
+    fetchTopic({ tag: 'ai', fetchImpl: async () => new Response('<html>empty</html>', { status: 200 }) }),
+    /no repositories for #ai/i,
+  );
+  await assert.rejects(fetchTopic({ tag: '   ', fetchImpl }), RangeError);
+  await assert.rejects(fetchTopic({ tag: 'ai', page: 2, fetchImpl: async () => new Response('x', { status: 503 }) }), /HTTP 503/);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Extended Trending retrieval                                                 */
+/* -------------------------------------------------------------------------- */
+
+function trendingArticle(owner, name, { stars = 100, forks = 10, gain = 5, word = 'today', lang = 'Python' } = {}) {
+  return `<article class="Box-row">
+    <h2 class="h3 lh-condensed"><a href="/${owner}/${name}">${owner} / ${name}</a></h2>
+    <p class="col-9 color-fg-muted my-1">Description for ${owner}/${name}</p>
+    <span class="d-inline-block float-sm-right">${gain} stars ${word}</span>
+    <span class="repo-language-color" style="background-color: #3572A5"></span>
+    <span itemprop="programmingLanguage">${lang}</span>
+    <a href="/${owner}/${name}/stargazers">${stars}</a>
+    <a href="/${owner}/${name}/forks">${forks}</a>
+  </article>`;
+}
+
+function trendingPage(articles) {
+  return `<html><body>${articles.join('\n')}</body></html>`;
+}
+
+test('nextTrendingLanguages and trendingLanguageUrl cover batching and encoding', () => {
+  assert.equal(TRENDING_MORE_LANGUAGES, 3);
+  assert.deepEqual(nextTrendingLanguages(), TRENDING_LANGUAGES.slice(0, 3));
+  assert.deepEqual(nextTrendingLanguages(['Python', 'typescript']), [
+    'javascript',
+    'go',
+    'rust',
+  ]);
+  assert.deepEqual(nextTrendingLanguages(['python'], 2), ['typescript', 'javascript']);
+  assert.deepEqual(nextTrendingLanguages([], 0), []);
+  assert.deepEqual(nextTrendingLanguages([], -3), []);
+  assert.deepEqual(nextTrendingLanguages('not-an-array'), TRENDING_LANGUAGES.slice(0, 3));
+  assert.deepEqual(nextTrendingLanguages(TRENDING_LANGUAGES), []);
+
+  assert.equal(trendingLanguageUrl('daily', 'python'), 'https://github.com/trending/python?since=daily');
+  assert.equal(trendingLanguageUrl('weekly', 'c++'), 'https://github.com/trending/c%2B%2B?since=weekly');
+  assert.equal(trendingLanguageUrl('monthly', 'c#'), 'https://github.com/trending/c%23?since=monthly');
+  assert.equal(
+    trendingLanguageUrl('daily', 'jupyter-notebook'),
+    'https://github.com/trending/jupyter-notebook?since=daily',
+  );
+});
+
+test('fetchTrendingMore fetches language pages in parallel, dedupes, excludes and ranks', async () => {
+  const week = { word: 'this week' };
+  const pages = {
+    python: [
+      trendingArticle('acme', 'one', { gain: 200, stars: 100, ...week }),
+      trendingArticle('acme', 'dup', { gain: 500, stars: 10, ...week }),
+      trendingArticle('beta', 'two', { gain: 300, stars: 50, ...week }),
+      trendingArticle('gone', 'existing', { gain: 999, stars: 999, ...week }),
+    ],
+    typescript: [
+      trendingArticle('ACME', 'DUP', { gain: 500, stars: 10, ...week }),
+      trendingArticle('gamma', 'three', { gain: 300, stars: 900, ...week }),
+      trendingArticle('delta', 'four', { gain: 100, stars: 9999, ...week }),
+    ],
+  };
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(url);
+    const language = url.match(/\/trending\/([^?]+)\?/)[1];
+    return new Response(trendingPage(pages[language]), { status: 200 });
+  };
+
+  const result = await fetchTrendingMore({
+    since: 'weekly',
+    languages: ['python', 'typescript', 'python', 'bogus'],
+    exclude: ['GONE/EXISTING'],
+    fetchImpl,
+  });
+
+  assert.deepEqual(calls.sort(), [
+    'https://github.com/trending/python?since=weekly',
+    'https://github.com/trending/typescript?since=weekly',
+  ]);
+  assert.deepEqual(result.languages, ['python', 'typescript']);
+  assert.deepEqual(
+    result.items.map((item) => item.fullName),
+    ['acme/dup', 'gamma/three', 'beta/two', 'acme/one', 'delta/four'],
+  );
+  assert.deepEqual(result.items.map((item) => item.rank), [1, 2, 3, 4, 5]);
+  assert.equal(result.items[0].fullName, 'acme/dup', 'first occurrence wins on case-insensitive duplicates');
+  assert.equal(result.items[0].periodStars, 500);
+  assert.equal(result.items[0].periodWord, 'this week');
+  assert.equal(typeof result.fetchedAt, 'number');
+});
+
+test('fetchTrendingMore starts all language requests before any resolves', async () => {
+  const started = [];
+  const gates = [];
+  const fetchImpl = (url) => {
+    const language = url.match(/\/trending\/([^?]+)\?/)[1];
+    started.push(language);
+    return new Promise((resolve) => {
+      gates.push(() =>
+        resolve(
+          new Response(trendingPage([trendingArticle('acme', language, { gain: 1 })]), {
+            status: 200,
+          }),
+        ),
+      );
+    });
+  };
+  const pending = fetchTrendingMore({ since: 'daily', languages: ['go', 'rust'], fetchImpl });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(started.sort(), ['go', 'rust'], 'both pages are requested together');
+  for (const open of gates) open();
+  const result = await pending;
+  assert.equal(result.items.length, 2);
+});
+
+test('fetchTrendingMore tolerates partial failures and caps the batch size', async () => {
+  const fetchImpl = async (url) => {
+    if (url.includes('/typescript?')) return new Response('nope', { status: 503 });
+    return new Response(
+      trendingPage([
+        trendingArticle('acme', 'a', { gain: 10 }),
+        trendingArticle('acme', 'b', { gain: 30 }),
+        trendingArticle('acme', 'c', { gain: 20 }),
+      ]),
+      { status: 200 },
+    );
+  };
+  const result = await fetchTrendingMore({
+    since: 'daily',
+    languages: ['python', 'typescript'],
+    fetchImpl,
+    limit: 2,
+  });
+  assert.deepEqual(result.languages, ['python'], 'only the language that answered counts as fetched');
+  assert.deepEqual(result.items.map((item) => item.fullName), ['acme/b', 'acme/c']);
+  assert.deepEqual(result.items.map((item) => item.rank), [1, 2]);
+
+  // When every requested page fails, the first error is surfaced.
+  await assert.rejects(
+    fetchTrendingMore({
+      since: 'daily',
+      languages: ['python', 'typescript'],
+      fetchImpl: async (url) => new Response('nope', { status: url.includes('python') ? 429 : 503 }),
+    }),
+    (err) => err instanceof TrendingError && /rate limiting.*429/i.test(err.message),
+  );
+
+  // No valid language names means no network request at all.
+  let called = false;
+  const empty = await fetchTrendingMore({
+    since: 'daily',
+    languages: ['bogus', 'nope'],
+    fetchImpl: async () => {
+      called = true;
+      return new Response('', { status: 200 });
+    },
+  });
+  assert.deepEqual(empty.items, []);
+  assert.deepEqual(empty.languages, []);
+  assert.equal(called, false);
+
+  await assert.rejects(
+    fetchTrendingMore({ since: 'yearly', languages: ['python'], fetchImpl }),
+    RangeError,
+  );
 });

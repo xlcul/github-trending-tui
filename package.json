@@ -1,6 +1,6 @@
 {
   "name": "github-trending-tui",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "A zero-dependency GitHub Trending explorer TUI that opens repositories in Zen Browser's Little Zen mini browser and downloads them into a tagged local catalogue.",
   "type": "module",
   "bin": {

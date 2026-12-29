@@ -4,16 +4,330 @@
  * unit test. Side effects are returned as action objects for app.js to run.
  */
 
-import { PERIODS } from './trending.js';
-import { parseTags } from './tags.js';
+import { PERIODS, TOPIC_PAGE_SIZE, nextTrendingLanguages, normalizeTopicSlug } from './trending.js';
+import { normalizeTag, parseTags } from './tags.js';
+import { parseRepoInput } from './library.js';
 
 export const PAGE_SIZE = 10;
 export const CACHE_TTL_MS = 5 * 60 * 1000;
 export const STATUS_TTL_MS = 3500;
 export const VIEWS = ['trending', 'catalogue', 'downloads'];
 
+export const CATALOGUE_SORTS = [
+  { id: 'downloaded', label: 'Recent' },
+  { id: 'updated', label: 'Updated' },
+  { id: 'name', label: 'Name' },
+  { id: 'stars', label: 'Stars' },
+  { id: 'language', label: 'Language' },
+];
+export const DEFAULT_CATALOGUE_SORT = 'downloaded';
+
+export function catalogueSortLabel(id) {
+  return (
+    CATALOGUE_SORTS.find((sort) => sort.id === id)?.label ??
+    CATALOGUE_SORTS.find((sort) => sort.id === DEFAULT_CATALOGUE_SORT).label
+  );
+}
+
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
+}
+
+/** Filter catalogue entries by a free-text query. */
+export function filterCatalogue(entries, query) {
+  const list = Array.isArray(entries) ? entries : [];
+  const raw = String(query ?? '').trim().toLowerCase();
+  if (!raw) return list.slice();
+  const terms = raw.split(/\s+/).filter(Boolean);
+  return list.filter((entry) => {
+    const tags = Array.isArray(entry.tags) ? entry.tags : [];
+    const haystack = [
+      entry.fullName,
+      entry.owner,
+      entry.name,
+      entry.language ?? '',
+      entry.description ?? '',
+      ...tags,
+    ]
+      .join('\n')
+      .toLowerCase();
+    return terms.every((term) => {
+      if (term.startsWith('#')) {
+        const wanted = normalizeTag(term.slice(1));
+        if (!wanted) return true;
+        return tags.some((tag) => String(tag).toLowerCase().startsWith(wanted));
+      }
+      return haystack.includes(term);
+    });
+  });
+}
+
+function compareText(a, b) {
+  return String(a ?? '').localeCompare(String(b ?? ''), 'en', { sensitivity: 'base' });
+}
+
+function timestampValue(value) {
+  if (value === null || value === undefined || value === '') return null;
+  return Number.isFinite(Number(value)) ? Number(value) : null;
+}
+
+function compareDescNullsLast(a, b) {
+  const left = timestampValue(a);
+  const right = timestampValue(b);
+  if (left === null && right === null) return 0;
+  if (left === null) return 1;
+  if (right === null) return -1;
+  return right - left;
+}
+
+/** Sort catalogue entries without mutating the input (ties keep their order). */
+export function sortCatalogue(entries, sortId = DEFAULT_CATALOGUE_SORT) {
+  const list = Array.isArray(entries) ? entries.slice() : [];
+  const id = CATALOGUE_SORTS.some((sort) => sort.id === sortId)
+    ? sortId
+    : DEFAULT_CATALOGUE_SORT;
+  if (id === 'downloaded') {
+    return list.sort((a, b) => compareDescNullsLast(a.downloadedAt, b.downloadedAt));
+  }
+  if (id === 'updated') {
+    return list.sort((a, b) => {
+      const byUpdated = compareDescNullsLast(a.updatedAt, b.updatedAt);
+      if (byUpdated !== 0) return byUpdated;
+      return compareDescNullsLast(a.downloadedAt, b.downloadedAt);
+    });
+  }
+  if (id === 'name') {
+    return list.sort((a, b) => compareText(a.fullName, b.fullName));
+  }
+  if (id === 'stars') {
+    return list.sort((a, b) => {
+      const left = Number.isFinite(Number(a.stars)) && a.stars !== null && a.stars !== undefined ? Number(a.stars) : null;
+      const right = Number.isFinite(Number(b.stars)) && b.stars !== null && b.stars !== undefined ? Number(b.stars) : null;
+      if (left === null && right === null) return compareText(a.fullName, b.fullName);
+      if (left === null) return 1;
+      if (right === null) return -1;
+      if (right !== left) return right - left;
+      return compareText(a.fullName, b.fullName);
+    });
+  }
+  // language
+  return list.sort((a, b) => {
+    const left = a.language ? String(a.language) : null;
+    const right = b.language ? String(b.language) : null;
+    if (left === null && right === null) return compareText(a.fullName, b.fullName);
+    if (left === null) return 1;
+    if (right === null) return -1;
+    const byLanguage = compareText(left, right);
+    if (byLanguage !== 0) return byLanguage;
+    return compareText(a.fullName, b.fullName);
+  });
+}
+
+/** Entries currently visible in the Catalogue: filtered, then sorted. */
+export function visibleCatalogue(state) {
+  const query = state?.catalogueQuery ?? '';
+  const sortId = state?.catalogueSort ?? DEFAULT_CATALOGUE_SORT;
+  return sortCatalogue(filterCatalogue(state?.catalogue, query), sortId);
+}
+
+function withCatalogueQuery(state, query, { reset = false } = {}) {
+  const next = { ...state, catalogueQuery: query };
+  const visible = visibleCatalogue(next);
+  const selected = reset ? 0 : clamp(state.catalogueSelected ?? 0, 0, Math.max(0, visible.length - 1));
+  return { ...next, catalogueSelected: selected };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Topic search (Trending "s")                                                 */
+/* -------------------------------------------------------------------------- */
+
+export function createTopicState() {
+  return {
+    active: false,
+    slug: '',
+    query: '',
+    items: [],
+    fetchedAt: null,
+    loading: false,
+    error: null,
+    loadingMore: false,
+    moreError: null,
+    pagesFetched: 0,
+    exhausted: false,
+  };
+}
+
+function emptyCacheEntry() {
+  return {
+    items: [],
+    fetchedAt: null,
+    loading: false,
+    error: null,
+    loadingMore: false,
+    moreError: null,
+    exhausted: false,
+    languagesFetched: [],
+  };
+}
+
+function topicState(state) {
+  return state.topic && typeof state.topic === 'object' ? state.topic : createTopicState();
+}
+
+/**
+ * Prepare a topic search when the user submits the prompt, before the fetch
+ * starts. Results for a different tag are cleared immediately; the same tag
+ * keeps its items until the refreshed ones arrive.
+ */
+export function topicSearchRequested(state, { slug, query = slug } = {}) {
+  const prev = topicState(state);
+  const same = prev.slug === slug;
+  const text = typeof query === 'string' && query.trim() ? query.trim() : slug;
+  return {
+    ...state,
+    selected: same ? clamp(state.selected ?? 0, 0, Math.max(0, prev.items.length - 1)) : 0,
+    topic: {
+      ...prev,
+      active: true,
+      slug,
+      query: text,
+      items: same ? prev.items : [],
+      fetchedAt: same ? prev.fetchedAt : null,
+      loading: false,
+      error: null,
+      loadingMore: false,
+      moreError: null,
+      pagesFetched: 0,
+      exhausted: false,
+    },
+  };
+}
+
+export function topicFetchStarted(state, { slug, query = slug } = {}) {
+  const prev = topicState(state);
+  const same = prev.slug === slug && prev.items.length > 0;
+  const text = typeof query === 'string' && query.trim() ? query.trim() : prev.query || slug;
+  return {
+    ...state,
+    selected: same ? clamp(state.selected ?? 0, 0, prev.items.length - 1) : 0,
+    topic: {
+      ...prev,
+      active: true,
+      slug,
+      query: text,
+      items: same ? prev.items : [],
+      fetchedAt: same ? prev.fetchedAt : null,
+      loading: true,
+      error: null,
+      loadingMore: false,
+      moreError: null,
+      pagesFetched: 0,
+      exhausted: false,
+    },
+  };
+}
+
+export function topicFetchSucceeded(
+  state,
+  { slug, items, fetchedAt, pagesFetched = 1, exhausted } = {},
+) {
+  const prev = topicState(state);
+  if (prev.slug !== slug) return state;
+  const nextItems = Array.isArray(items) ? items : [];
+  const pageCount = Number.isFinite(Number(pagesFetched)) ? Number(pagesFetched) : 1;
+  return {
+    ...state,
+    selected: clamp(state.selected ?? 0, 0, Math.max(0, nextItems.length - 1)),
+    topic: {
+      ...prev,
+      items: nextItems,
+      fetchedAt: fetchedAt ?? Date.now(),
+      loading: false,
+      error: null,
+      loadingMore: false,
+      moreError: null,
+      pagesFetched: pageCount,
+      exhausted: exhausted ?? nextItems.length < TOPIC_PAGE_SIZE,
+    },
+  };
+}
+
+export function topicFetchFailed(state, { slug, error } = {}) {
+  const prev = topicState(state);
+  if (prev.slug !== slug) return state;
+  return {
+    ...state,
+    topic: { ...prev, loading: false, loadingMore: false, error: error || 'Unknown error' },
+  };
+}
+
+function mergeRepoItems(existing, incoming) {
+  const merged = Array.isArray(existing) ? existing.slice() : [];
+  const seen = new Set(merged.map((item) => String(item?.fullName ?? '').toLowerCase()));
+  for (const item of Array.isArray(incoming) ? incoming : []) {
+    const key = String(item?.fullName ?? '').toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+  }
+  return merged.map((item, index) =>
+    item.rank === index + 1 ? item : { ...item, rank: index + 1 },
+  );
+}
+
+/** Append lazily loaded repositories to the active topic search. */
+export function appendMoreTopicSucceeded(
+  state,
+  { slug, items = [], pagesFetched, exhausted = false } = {},
+) {
+  const prev = topicState(state);
+  if (!prev.active || prev.slug !== slug) return state;
+  const merged = mergeRepoItems(prev.items, items);
+  const pageNumber = Number(pagesFetched);
+  const nextPages = Number.isFinite(pageNumber)
+    ? Math.max(prev.pagesFetched ?? 1, Math.floor(pageNumber))
+    : (prev.pagesFetched ?? 1);
+  return {
+    ...state,
+    selected: clamp(state.selected ?? 0, 0, Math.max(0, merged.length - 1)),
+    topic: {
+      ...prev,
+      items: merged,
+      pagesFetched: nextPages,
+      loadingMore: false,
+      moreError: null,
+      exhausted: Boolean(exhausted) || Boolean(prev.exhausted),
+    },
+  };
+}
+
+export function appendMoreTopicFailed(state, { slug, error } = {}) {
+  const prev = topicState(state);
+  if (prev.slug !== slug) return state;
+  return {
+    ...state,
+    selected: clamp(state.selected ?? 0, 0, Math.max(0, prev.items.length - 1)),
+    topic: {
+      ...prev,
+      loadingMore: false,
+      moreError: error || 'Could not load more repositories.',
+    },
+  };
+}
+
+/** Leave topic search and show the normal period list again. */
+export function closeTopic(state) {
+  const prev = topicState(state);
+  if (!prev.active) return state;
+  return { ...state, topic: { ...prev, active: false } };
+}
+
+/** The list the Trending view currently shows: topic results or the period cache. */
+export function currentTrendingSource(state) {
+  const topic = topicState(state);
+  if (topic.active) return { ...topic, isTopic: true };
+  const entry = state.cache?.[state.period] ?? emptyCacheEntry();
+  return { ...entry, isTopic: false };
 }
 
 export function createState({
@@ -22,6 +336,8 @@ export function createState({
   libraryDir = '',
   catalogue = [],
   jobs = [],
+  catalogueQuery = '',
+  catalogueSort = DEFAULT_CATALOGUE_SORT,
 } = {}) {
   const startPeriod = PERIODS.includes(period) ? period : 'daily';
   return {
@@ -30,16 +346,18 @@ export function createState({
     selected: 0,
     catalogueSelected: 0,
     downloadsSelected: 0,
+    catalogueQuery: typeof catalogueQuery === 'string' ? catalogueQuery : '',
+    catalogueSort: CATALOGUE_SORTS.some((sort) => sort.id === catalogueSort)
+      ? catalogueSort
+      : DEFAULT_CATALOGUE_SORT,
+    helpOpen: false,
+    helpScroll: 0,
     browser: browser === 'default' ? 'default' : 'zen',
     status: null, // { text, tone: 'info'|'success'|'error' }
-    prompt: null, // { type: 'download'|'remove'|'tags', ... }
+    prompt: null, // { type: 'download'|'remove'|'tags'|'filter'|'add'|'topic', ... }
     libraryDir: typeof libraryDir === 'string' ? libraryDir : '',
-    cache: Object.fromEntries(
-      PERIODS.map((id) => [
-        id,
-        { items: [], fetchedAt: null, loading: false, error: null },
-      ]),
-    ),
+    cache: Object.fromEntries(PERIODS.map((id) => [id, emptyCacheEntry()])),
+    topic: createTopicState(),
     catalogue: Array.isArray(catalogue) ? catalogue.slice() : [],
     jobs: Array.isArray(jobs) ? jobs.slice() : [],
   };
@@ -64,7 +382,13 @@ function withCache(state, period, entry) {
 export function fetchStarted(state, period) {
   const entry = state.cache[period];
   if (!entry || entry.loading) return state;
-  return withCache(state, period, { ...entry, loading: true, error: null });
+  return withCache(state, period, {
+    ...entry,
+    loading: true,
+    error: null,
+    loadingMore: false,
+    moreError: null,
+  });
 }
 
 export function fetchSucceeded(state, period, { items, fetchedAt }) {
@@ -76,6 +400,10 @@ export function fetchSucceeded(state, period, { items, fetchedAt }) {
     fetchedAt,
     loading: false,
     error: null,
+    loadingMore: false,
+    moreError: null,
+    exhausted: false,
+    languagesFetched: [],
   });
   if (state.period === period && next.selected >= items.length) {
     return { ...next, selected: Math.max(0, items.length - 1) };
@@ -93,6 +421,67 @@ export function fetchFailed(state, period, message) {
   });
 }
 
+/** Mark the period as lazily loading another batch of repositories. */
+export function appendMoreStarted(state, period) {
+  const entry = state.cache?.[period];
+  if (!entry || entry.loadingMore) return state;
+  return withCache(state, period, { ...entry, loadingMore: true, moreError: null });
+}
+
+/** Append a lazily loaded batch of repositories to a period cache entry. */
+export function appendMoreSucceeded(
+  state,
+  period,
+  { items = [], languages = [], exhausted = false } = {},
+) {
+  const entry = state.cache?.[period];
+  if (!entry) return state;
+  const merged = mergeRepoItems(entry.items, items);
+  const fetched = Array.isArray(entry.languagesFetched) ? entry.languagesFetched : [];
+  const added = [];
+  for (const language of Array.isArray(languages) ? languages : []) {
+    const key = String(language).toLowerCase();
+    if (key && !fetched.includes(key) && !added.includes(key)) added.push(key);
+  }
+  const next = withCache(state, period, {
+    ...entry,
+    items: merged,
+    languagesFetched: [...fetched, ...added],
+    loadingMore: false,
+    moreError: null,
+    exhausted: Boolean(exhausted) || Boolean(entry.exhausted),
+  });
+  if (state.period === period && next.selected >= merged.length) {
+    return { ...next, selected: Math.max(0, merged.length - 1) };
+  }
+  return next;
+}
+
+export function appendMoreFailed(state, period, message) {
+  const entry = state.cache?.[period];
+  if (!entry) return state;
+  const next = withCache(state, period, {
+    ...entry,
+    loadingMore: false,
+    moreError: message || 'Could not load more repositories.',
+  });
+  if (state.period === period && next.selected >= (entry.items?.length ?? 0)) {
+    return { ...next, selected: Math.max(0, (entry.items?.length ?? 0) - 1) };
+  }
+  return next;
+}
+
+/** Clear a lazy batch that was aborted (for example after a period switch). */
+export function appendMoreCancelled(state, period) {
+  const entry = state.cache?.[period];
+  if (!entry || !entry.loadingMore) return state;
+  const next = withCache(state, period, { ...entry, loadingMore: false, moreError: null });
+  if (state.period === period && next.selected >= (entry.items?.length ?? 0)) {
+    return { ...next, selected: Math.max(0, (entry.items?.length ?? 0) - 1) };
+  }
+  return next;
+}
+
 export function setStatus(state, text, tone = 'info') {
   return { ...state, status: { text, tone } };
 }
@@ -104,10 +493,11 @@ export function clearStatus(state) {
 /** Replace the catalogue snapshot, clamping the catalogue cursor. */
 export function setCatalogue(state, entries) {
   const catalogue = Array.isArray(entries) ? entries.slice() : [];
+  const next = { ...state, catalogue };
+  const visible = visibleCatalogue(next);
   return {
-    ...state,
-    catalogue,
-    catalogueSelected: clamp(state.catalogueSelected ?? 0, 0, Math.max(0, catalogue.length - 1)),
+    ...next,
+    catalogueSelected: clamp(state.catalogueSelected ?? 0, 0, Math.max(0, visible.length - 1)),
   };
 }
 
@@ -158,11 +548,39 @@ function confirmationAction(prompt) {
     : { type: 'remove', entry: prompt.entry };
 }
 
+/**
+ * Apply a text-editing key to a prompt value. Returns the updated prompt, or
+ * null when the key does not edit text. Printable input only: control
+ * characters (Tab, arrow escape sequences, Delete, …) are ignored.
+ */
+function editPromptValue(prompt, str, key, maxLength) {
+  const name = String(key.name || '');
+  const current = prompt.value ?? '';
+  let value;
+  if (name === 'backspace') {
+    value = [...current].slice(0, -1).join('');
+  } else if (key.ctrl && name === 'u') {
+    value = '';
+  } else if (
+    typeof str === 'string' &&
+    str.length > 0 &&
+    !key.ctrl &&
+    !key.meta &&
+    !/[\x00-\x1f\x7f]/.test(str)
+  ) {
+    value = [...(current + str)].slice(0, maxLength).join('');
+  } else {
+    return null;
+  }
+  return { ...prompt, value };
+}
+
 function handlePromptKey(state, str, key) {
   const prompt = state.prompt;
   const name = String(key.name || '');
   const noop = { state, action: null };
   if (key.ctrl && name === 'c') return { state, action: { type: 'quit' } };
+  const isEnter = name === 'return' || name === 'enter';
 
   if (prompt.type === 'download' || prompt.type === 'remove') {
     const confirm = () => ({
@@ -187,7 +605,7 @@ function handlePromptKey(state, str, key) {
     }
 
     // Enter activates the highlighted button.
-    if (name === 'return' || name === 'enter') {
+    if (isEnter) {
       return confirmationChoice(prompt) === 'yes' ? confirm() : cancel();
     }
     return noop;
@@ -195,45 +613,133 @@ function handlePromptKey(state, str, key) {
 
   if (prompt.type === 'tags') {
     if (name === 'escape') return { state: { ...state, prompt: null }, action: null };
-    if (name === 'return' || name === 'enter') {
+    if (isEnter) {
       return {
         state: { ...state, prompt: null },
         action: { type: 'set-tags', id: prompt.entry.id, tags: parseTags(prompt.value) },
       };
     }
-    const current = prompt.value ?? '';
-    let value;
-    if (name === 'backspace') {
-      value = [...current].slice(0, -1).join('');
-    } else if (key.ctrl && name === 'u') {
-      value = '';
-    } else if (
-      typeof str === 'string' &&
-      str.length > 0 &&
-      !key.ctrl &&
-      !key.meta &&
-      !/[\x00-\x1f\x7f]/.test(str)
-    ) {
-      // Control characters (Tab, arrow escape sequences, Delete, …) are not
-      // text; only printable input is appended to the tag list.
-      value = [...(current + str)].slice(0, 120).join('');
-    } else {
-      return noop;
+    const edited = editPromptValue(prompt, str, key, 120);
+    if (!edited) return noop;
+    return { state: { ...state, prompt: edited }, action: null };
+  }
+
+  if (prompt.type === 'filter') {
+    if (name === 'escape') {
+      // Revert to the query that was active when the prompt opened.
+      const reverted = withCatalogueQuery(state, prompt.original ?? '', { reset: false });
+      return { state: { ...reverted, prompt: null }, action: null };
     }
-    return { state: { ...state, prompt: { ...prompt, value } }, action: null };
+    if (isEnter) {
+      const query = String(prompt.value ?? '').trim();
+      const applied = withCatalogueQuery(state, query, { reset: false });
+      return { state: { ...applied, prompt: null }, action: null };
+    }
+    const edited = editPromptValue(prompt, str, key, 120);
+    if (!edited) return noop;
+    // Live filtering: the visible list updates as the user types.
+    const filtered = withCatalogueQuery(state, edited.value, { reset: true });
+    return { state: { ...filtered, prompt: edited }, action: null };
+  }
+
+  if (prompt.type === 'add') {
+    if (name === 'escape') return { state: { ...state, prompt: null }, action: null };
+    if (isEnter) {
+      const result = parseRepoInput(prompt.value ?? '');
+      if (!result.ok) {
+        return {
+          state: { ...state, prompt: { ...prompt, error: result.error } },
+          action: null,
+        };
+      }
+      return {
+        state: { ...state, prompt: null },
+        action: { type: 'add-repo', repo: result.repo },
+      };
+    }
+    const edited = editPromptValue(prompt, str, key, 300);
+    if (!edited) return noop;
+    return { state: { ...state, prompt: { ...edited, error: null } }, action: null };
+  }
+
+  if (prompt.type === 'topic') {
+    if (name === 'escape') return { state: { ...state, prompt: null }, action: null };
+    if (isEnter) {
+      const raw = String(prompt.value ?? '').trim();
+      const slug = normalizeTopicSlug(raw);
+      if (!slug) {
+        return {
+          state: {
+            ...state,
+            prompt: { ...prompt, error: 'Type a topic tag, e.g. ai or react.' },
+          },
+          action: null,
+        };
+      }
+      const next = { ...topicSearchRequested(state, { slug, query: raw }), prompt: null };
+      return {
+        state: next,
+        action: { type: 'fetch-topic', slug, query: raw, force: false },
+      };
+    }
+    const edited = editPromptValue(prompt, str, key, 50);
+    if (!edited) return noop;
+    return { state: { ...state, prompt: { ...edited, error: null } }, action: null };
   }
 
   return { state: { ...state, prompt: null }, action: null };
 }
 
+function handleHelpKey(state, str, key) {
+  const name = String(key.name || '');
+  const noop = { state, action: null };
+  const close = () => ({ state: { ...state, helpOpen: false, helpScroll: 0 }, action: null });
+  if (str === '?' || str === 'q' || str === 'Q' || name === 'escape') return close();
+
+  const scroll = Number.isFinite(Number(state.helpScroll)) ? Number(state.helpScroll) : 0;
+  if (name === 'down' || str === 'j' || str === 'J') {
+    return { state: { ...state, helpScroll: scroll + 1 }, action: null };
+  }
+  if (name === 'up' || str === 'k' || str === 'K') {
+    return { state: { ...state, helpScroll: Math.max(0, scroll - 1) }, action: null };
+  }
+  if (
+    name === 'pagedown' || name === 'right' || name === 'space' ||
+    str === 'l' || str === 'L' || str === ' '
+  ) {
+    return { state: { ...state, helpScroll: scroll + 10 }, action: null };
+  }
+  if (name === 'pageup' || name === 'left' || str === 'h' || str === 'H') {
+    return { state: { ...state, helpScroll: Math.max(0, scroll - 10) }, action: null };
+  }
+  if (name === 'home' || str === 'g') return { state: { ...state, helpScroll: 0 }, action: null };
+  // The app/renderer clamps this to the last page of content; the app stores
+  // the clamped offset back into state so k/PgUp can step back from the end.
+  if (name === 'end' || str === 'G') return { state: { ...state, helpScroll: 100000 }, action: null };
+  return noop;
+}
+
 function handleTrendingKey(state, str, key) {
   const name = String(key.name || '');
-  const entry = state.cache[state.period];
-  const count = entry.items.length;
+  const topic = state.topic?.active ? state.topic : null;
+  const entry = topic ?? state.cache[state.period];
+  const items = entry?.items ?? [];
+  const count = items.length;
   const hasItems = count > 0;
   const noop = { state, action: null };
 
-  // Time period selector: 1/2/3 pick directly, t cycles forward.
+  // s opens the GitHub topic ("search by tag") prompt. While a topic search
+  // is active it is prefilled so the user can adjust the tag.
+  if (str === 's' || str === 'S') {
+    const value = topic ? String(state.topic.query || state.topic.slug || '') : '';
+    return {
+      state: { ...state, prompt: { type: 'topic', value, error: null } },
+      action: null,
+    };
+  }
+
+  // Time period selector: 1/2/3 pick directly, t cycles forward. Picking a
+  // period leaves an active topic search and returns to the normal list.
   let nextPeriod = null;
   if (str === '1') nextPeriod = 'daily';
   else if (str === '2') nextPeriod = 'weekly';
@@ -244,12 +750,33 @@ function handleTrendingKey(state, str, key) {
   }
 
   if (nextPeriod) {
+    if (topic) {
+      const next = {
+        ...state,
+        period: nextPeriod,
+        selected: 0,
+        status: null,
+        topic: { ...state.topic, active: false },
+      };
+      return { state: next, action: { type: 'fetch', period: nextPeriod, force: false } };
+    }
     if (nextPeriod === state.period) return noop;
     const next = { ...state, period: nextPeriod, selected: 0, status: null };
     return { state: next, action: { type: 'fetch', period: nextPeriod, force: false } };
   }
 
   if (str === 'r' || str === 'R') {
+    if (topic) {
+      return {
+        state,
+        action: {
+          type: 'fetch-topic',
+          slug: state.topic.slug,
+          query: state.topic.query || state.topic.slug,
+          force: true,
+        },
+      };
+    }
     return {
       state,
       action: { type: 'fetch', period: state.period, force: true },
@@ -260,7 +787,7 @@ function handleTrendingKey(state, str, key) {
   // globally) jumps to the downloads tab.
   if (str === 'd') {
     if (!hasItems) return noop;
-    const repo = entry.items[clamp(state.selected, 0, count - 1)];
+    const repo = items[clamp(state.selected, 0, count - 1)];
     return {
       state: { ...state, prompt: { type: 'download', repo, choice: 'yes' } },
       action: null,
@@ -269,7 +796,7 @@ function handleTrendingKey(state, str, key) {
 
   if (name === 'return' || name === 'enter') {
     if (!hasItems) return noop;
-    const repo = entry.items[clamp(state.selected, 0, count - 1)];
+    const repo = items[clamp(state.selected, 0, count - 1)];
     return {
       state,
       action: { type: 'open', url: repo.url, fullName: repo.fullName },
@@ -278,45 +805,125 @@ function handleTrendingKey(state, str, key) {
 
   if (!hasItems) return noop;
 
-  const selected = clamp(state.selected, 0, count - 1);
+  const lastIndex = count - 1;
+  const rawSelected = Number.isFinite(Number(state.selected)) ? Number(state.selected) : 0;
+  // While the next page is loading, selected already points at the target row
+  // beyond the currently loaded items.
+  const pendingPage = rawSelected > lastIndex;
+  const selected = clamp(rawSelected, 0, lastIndex);
   const pages = Math.max(1, Math.ceil(count / PAGE_SIZE));
-  const page = Math.min(pages - 1, Math.floor(selected / PAGE_SIZE));
-  const offset = selected - page * PAGE_SIZE;
+  const loadedPage = Math.min(pages - 1, Math.floor(selected / PAGE_SIZE));
+  const page = pendingPage ? Math.floor(rawSelected / PAGE_SIZE) : loadedPage;
+  const offset = pendingPage ? rawSelected % PAGE_SIZE : selected - loadedPage * PAGE_SIZE;
 
   const moveTo = (index) => {
-    const target = clamp(index, 0, count - 1);
+    const target = clamp(index, 0, lastIndex);
     return target === state.selected ? noop : { state: { ...state, selected: target }, action: null };
   };
 
-  if (name === 'down' || str === 'j' || str === 'J') return moveTo(selected + 1);
-  if (name === 'up' || str === 'k' || str === 'K') return moveTo(selected - 1);
+  if (name === 'down' || str === 'j' || str === 'J') {
+    return pendingPage ? noop : moveTo(selected + 1);
+  }
+  if (name === 'up' || str === 'k' || str === 'K') {
+    return pendingPage ? moveTo(lastIndex) : moveTo(selected - 1);
+  }
 
   if (
     name === 'right' || name === 'pagedown' || str === 'l' || str === 'L' || str === 'n'
   ) {
-    const nextPage = Math.min(page + 1, pages - 1);
-    return moveTo(nextPage * PAGE_SIZE + offset);
+    if (pendingPage) return noop;
+    const nextPage = page + 1;
+    if (nextPage < pages) return moveTo(nextPage * PAGE_SIZE + offset);
+
+    // Moving past the last loaded page: lazily retrieve the next 2-5 pages
+    // (20-50 entries) in one batch and land on the matching row afterwards.
+    const targetIndex = nextPage * PAGE_SIZE + offset;
+    if (topic) {
+      if (topic.loadingMore || topic.exhausted) return noop;
+      const startPage = Math.max(1, Number(topic.pagesFetched) || 1) + 1;
+      return {
+        state: {
+          ...state,
+          selected: targetIndex,
+          topic: { ...topic, loadingMore: true, moreError: null },
+        },
+        action: {
+          type: 'fetch-more-topic',
+          slug: topic.slug,
+          query: topic.query || topic.slug,
+          pages: [startPage, startPage + 1],
+        },
+      };
+    }
+    if (entry.loadingMore || entry.exhausted || entry.loading) return noop;
+    const languages = nextTrendingLanguages(entry.languagesFetched ?? []);
+    if (languages.length === 0) return noop;
+    const started = appendMoreStarted(state, state.period);
+    return {
+      state: { ...started, selected: targetIndex },
+      action: { type: 'fetch-more', period: state.period, languages },
+    };
   }
 
   if (
     name === 'left' || name === 'pageup' || str === 'h' || str === 'H' || str === 'p'
   ) {
     const prevPage = Math.max(page - 1, 0);
-    return moveTo(prevPage * PAGE_SIZE + offset);
+    const target = pendingPage
+      ? clamp(prevPage * PAGE_SIZE + offset, 0, lastIndex)
+      : prevPage * PAGE_SIZE + offset;
+    return moveTo(target);
   }
 
   if (name === 'home' || str === 'g') return moveTo(0);
-  if (name === 'end' || str === 'G') return moveTo(count - 1);
+  if (name === 'end' || str === 'G') return moveTo(lastIndex);
 
   return noop;
 }
 
 function handleCatalogueKey(state, str, key) {
   const name = String(key.name || '');
-  const entries = state.catalogue;
+  const entries = visibleCatalogue(state);
   const count = entries.length;
+  const total = state.catalogue.length;
   const hasItems = count > 0;
   const noop = { state, action: null };
+
+  // Catalogue-wide keys work even when nothing is visible.
+  if (str === 'a' || str === 'A') {
+    return {
+      state: { ...state, prompt: { type: 'add', value: '', error: null } },
+      action: null,
+    };
+  }
+  if (str === '/') {
+    const query = state.catalogueQuery ?? '';
+    return {
+      state: { ...state, prompt: { type: 'filter', value: query, original: query } },
+      action: null,
+    };
+  }
+  if (str === 's' || str === 'S') {
+    const selected = hasItems ? clamp(state.catalogueSelected ?? 0, 0, count - 1) : 0;
+    const current = entries[selected];
+    const index = CATALOGUE_SORTS.findIndex(
+      (sort) => sort.id === (state.catalogueSort ?? DEFAULT_CATALOGUE_SORT),
+    );
+    const nextSort = CATALOGUE_SORTS[(index + 1) % CATALOGUE_SORTS.length].id;
+    const next = { ...state, catalogueSort: nextSort };
+    const visible = visibleCatalogue(next);
+    let nextSelected = 0;
+    if (current) {
+      // Keep the same package selected when the order changes.
+      const found = visible.findIndex((item) => item.id === current.id);
+      nextSelected = found >= 0 ? found : clamp(selected, 0, Math.max(0, visible.length - 1));
+    }
+    return { state: { ...next, catalogueSelected: nextSelected }, action: null };
+  }
+  if (str === 'r' && total > 0) {
+    return { state, action: { type: 'refresh-catalogue' } };
+  }
+
   if (!hasItems) return noop;
 
   const selected = clamp(state.catalogueSelected ?? 0, 0, count - 1);
@@ -329,6 +936,8 @@ function handleCatalogueKey(state, str, key) {
 
   if (name === 'down' || str === 'j' || str === 'J') return moveTo(selected + 1);
   if (name === 'up' || str === 'k' || str === 'K') return moveTo(selected - 1);
+  if (name === 'pagedown' || str === 'l' || str === 'L') return moveTo(selected + PAGE_SIZE);
+  if (name === 'pageup' || str === 'h' || str === 'H') return moveTo(selected - PAGE_SIZE);
   if (name === 'home' || str === 'g') return moveTo(0);
   if (name === 'end' || str === 'G') return moveTo(count - 1);
 
@@ -356,8 +965,23 @@ function handleCatalogueKey(state, str, key) {
   if (str === 'b' || str === 'B') {
     return { state, action: { type: 'open', url: entry.url, fullName: entry.fullName } };
   }
-  if (str === 'r' || str === 'R') {
-    return { state, action: { type: 'refresh-catalogue' } };
+  // d and Shift+R re-download a package whose folder went missing. For a
+  // package that is still on disk, point at u (update) instead.
+  if (str === 'd' || str === 'R') {
+    if (entry.available === false) {
+      return {
+        state: { ...state, prompt: { type: 'download', repo: entry, choice: 'yes' } },
+        action: null,
+      };
+    }
+    return {
+      state,
+      action: {
+        type: 'notice',
+        text: `${entry.fullName} is already downloaded — press u to update it.`,
+        tone: 'info',
+      },
+    };
   }
 
   return noop;
@@ -380,6 +1004,8 @@ function handleDownloadsKey(state, str, key) {
 
   if (name === 'down' || str === 'j' || str === 'J') return moveTo(selected + 1);
   if (name === 'up' || str === 'k' || str === 'K') return moveTo(selected - 1);
+  if (name === 'pagedown' || str === 'l' || str === 'L') return moveTo(selected + PAGE_SIZE);
+  if (name === 'pageup' || str === 'h' || str === 'H') return moveTo(selected - PAGE_SIZE);
   if (name === 'home' || str === 'g') return moveTo(0);
   if (name === 'end' || str === 'G') return moveTo(count - 1);
 
@@ -414,7 +1040,12 @@ export function handleKey(state, str, key = {}) {
   const name = String(key.name || '');
   if (key.ctrl && name === 'c') return { state, action: { type: 'quit' } };
 
+  // The help overlay is modal: any key goes to it before dialogs or views.
+  if (state.helpOpen) return handleHelpKey(state, str, key);
   if (state.prompt) return handlePromptKey(state, str, key);
+
+  // ? opens the help overlay from any view (when no dialog is open).
+  if (str === '?') return { state: { ...state, helpOpen: true, helpScroll: 0 }, action: null };
 
   // Shift+D opens the downloads tab from anywhere.
   if (str === 'D') return switchView(state, 'downloads');
@@ -423,6 +1054,14 @@ export function handleKey(state, str, key = {}) {
 
   if (str === 'q' || str === 'Q') return { state, action: { type: 'quit' } };
   if (name === 'escape') {
+    // Esc clears an active catalogue filter first, then leaves topic search,
+    // then goes back to Trending (where Esc quits).
+    if (state.view === 'catalogue' && state.catalogueQuery) {
+      return { state: withCatalogueQuery(state, '', { reset: true }), action: null };
+    }
+    if (state.view === 'trending' && state.topic?.active) {
+      return { state: closeTopic(state), action: null };
+    }
     if (state.view !== 'trending') return switchView(state, 'trending');
     return { state, action: { type: 'quit' } };
   }

@@ -101,10 +101,18 @@ test('main prints help and version without touching the network', async () => {
   assert.match(HELP, /Downloads/);
   assert.match(HELP, /Shift\+D/);
   assert.match(HELP, /download the selected repository/i);
+  assert.match(HELP, /Search GitHub by topic tag/);
+  assert.match(HELP, /Filter by name, owner, language, #tag or description/);
+  assert.match(HELP, /Cycle sort/);
+  assert.match(HELP, /Add a repository by owner\/repo or a GitHub URL/);
+  assert.match(HELP, /Re-download a package whose folder is missing/);
+  assert.match(HELP, /help overlay/i);
+  assert.match(HELP, /retrieves more pages on demand/);
 
   capture = makeIo();
   assert.equal(await main(['--version'], capture.io), 0);
   assert.equal(capture.out.text, `${VERSION}\n`);
+  assert.equal(VERSION, '1.2.0');
 });
 
 test('main returns exit code 2 and explains bad arguments', async () => {

@@ -4,6 +4,25 @@ import assert from 'node:assert/strict';
 import {
   PAGE_SIZE,
   CACHE_TTL_MS,
+  CATALOGUE_SORTS,
+  DEFAULT_CATALOGUE_SORT,
+  catalogueSortLabel,
+  filterCatalogue,
+  sortCatalogue,
+  visibleCatalogue,
+  createTopicState,
+  topicSearchRequested,
+  topicFetchStarted,
+  topicFetchSucceeded,
+  topicFetchFailed,
+  appendMoreTopicSucceeded,
+  appendMoreTopicFailed,
+  closeTopic,
+  currentTrendingSource,
+  appendMoreStarted,
+  appendMoreSucceeded,
+  appendMoreFailed,
+  appendMoreCancelled,
   createState,
   currentEntry,
   isCacheFresh,
@@ -19,6 +38,7 @@ import {
   confirmationChoice,
   handleKey,
 } from '../src/state.js';
+import { TOPIC_PAGE_SIZE, TRENDING_LANGUAGES } from '../src/trending.js';
 
 function makeItems(count, offset = 0) {
   return Array.from({ length: count }, (_, index) => ({
@@ -99,7 +119,16 @@ test('createState builds tabs, idle caches, empty catalogue and empty queue', ()
   assert.deepEqual(state.jobs, []);
   assert.deepEqual(Object.keys(state.cache), ['daily', 'weekly', 'monthly']);
   for (const entry of Object.values(state.cache)) {
-    assert.deepEqual(entry, { items: [], fetchedAt: null, loading: false, error: null });
+    assert.deepEqual(entry, {
+      items: [],
+      fetchedAt: null,
+      loading: false,
+      error: null,
+      loadingMore: false,
+      moreError: null,
+      exhausted: false,
+      languagesFetched: [],
+    });
   }
   assert.equal(createState({ period: 'bogus' }).period, 'daily');
   assert.equal(createState({ browser: 'default' }).browser, 'default');
@@ -218,26 +247,44 @@ test('h/l, arrows and PgUp/PgDn jump a page while keeping the offset', () => {
   result = press(result.state, 'h');
   assert.equal(result.state.selected, 3, 'returning keeps the offset');
 
-  // On a full page, going forward again lands on the same offset of page 2.
-  result = press(result.state, 'l');
-  assert.equal(result.state.selected, 13);
-  // Page 3 only has one item (index 20), so a jump to offset 3 clamps to index 22.
-  result = press(result.state, 'l');
-  assert.equal(result.state.selected, 22, 'clamped to the last item of the last page');
-  assert.equal(press(result.state, 'l').state.selected, 22, 'stays put on the last page');
-  // From the clamped index 22 (page 3, offset 2) going back lands at page 2, offset 2.
-  result = press(result.state, 'h');
-  assert.equal(result.state.selected, 12);
-  result = press(result.state, 'h');
-  assert.equal(result.state.selected, 2);
-  assert.equal(press(result.state, 'h').state.selected, 2);
+  // Three full pages: going forward twice lands on page 3, same offset.
+  let full = press(readyState(30, { selected: 3 }), 'l');
+  full = press(full.state, 'l');
+  assert.equal(full.state.selected, 23);
+  assert.equal(press(full.state, 'h').state.selected, 13);
+  assert.equal(press(press(full.state, 'h').state, 'h').state.selected, 3);
+
+  // The last loaded page of 23 items is page 3 (index 20 only), so a jump to
+  // offset 3 clamps to index 22 (page 3, offset 2). Moving past it is not
+  // possible yet: it asks for a lazy batch and remembers the target row
+  // (page 4, offset 2 => index 32).
+  const page3 = press(press(state, 'l').state, 'l');
+  assert.equal(page3.state.selected, 22, 'clamped to the last item of the last page');
+  result = press(page3.state, 'l');
+  assert.equal(result.state.selected, 32);
+  assert.deepEqual(result.action, {
+    type: 'fetch-more',
+    period: 'daily',
+    languages: ['python', 'typescript', 'javascript'],
+  });
+  assert.equal(result.state.cache.daily.loadingMore, true);
+  assert.equal(result.state.cache.daily.items.length, 23, 'items arrive asynchronously');
+
+  // While the batch is in flight another forward press does nothing, k steps
+  // back to the last loaded item and h goes back a page at the same offset.
+  const again = press(result.state, 'l');
+  assert.equal(again.action, null);
+  assert.equal(again.state, result.state);
+  assert.equal(press(result.state, 'k').state.selected, 22);
+  const back = press(result.state, 'h');
+  assert.equal(back.state.selected, 22, 'clamped to the last loaded item');
+  assert.equal(back.action, null);
 
   assert.equal(press(state, '', { name: 'right' }).state.selected, 13);
   assert.equal(press(readyState(30, { selected: 15 }), '', { name: 'pagedown' }).state.selected, 25);
   assert.equal(press(readyState(30, { selected: 15 }), '', { name: 'pageup' }).state.selected, 5);
   assert.equal(press(state, 'n').state.selected, 13);
   assert.equal(press(readyState(23, { selected: 13 }), 'p').state.selected, 3);
-  assert.equal(press(readyState(23, { selected: 22 }), 'l').state.selected, 22);
 });
 
 test('Home/End and g/G jump to the first and last repository', () => {
@@ -423,11 +470,14 @@ test('Shift+D jumps to the downloads tab from any view and selects the newest jo
   assert.equal(fromCatalogue.state.downloadsSelected, 0);
   assert.equal(fromCatalogue.state.catalogueSelected, 2, 'other tab cursors are remembered');
 
-  // Lowercase d in the catalogue is not a download shortcut.
-  const lower = press({ ...cat, view: 'catalogue' }, 'd');
+  // Lowercase d in the catalogue is not a download shortcut for a package
+  // that is already on disk: it only reminds the user to update it.
+  const catView = { ...cat, view: 'catalogue' };
+  const lower = press(catView, 'd');
   assert.equal(lower.state.view, 'catalogue');
-  assert.equal(lower.action, null);
-  assert.equal(lower.state, lower.state);
+  assert.equal(lower.state, catView);
+  assert.match(lower.action.text, /is already downloaded — press u to update it\.$/);
+  assert.equal(lower.action.tone, 'info');
 });
 
 test('q always quits; Esc goes back to Trending from other tabs', () => {
@@ -642,4 +692,1040 @@ test('empty downloads view ignores navigation and actions', () => {
 test('currentEntry returns the cache entry for the active period', () => {
   const state = readyState(2, { period: 'weekly' });
   assert.equal(currentEntry(state), state.cache.weekly);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Catalogue filtering and sorting                                             */
+/* -------------------------------------------------------------------------- */
+
+function repoEntry(overrides) {
+  const [owner, name] = overrides.id.split('/');
+  return {
+    id: overrides.id,
+    owner,
+    name,
+    fullName: overrides.id,
+    url: `https://github.com/${overrides.id}`,
+    description: '',
+    language: null,
+    stars: null,
+    tags: [],
+    available: true,
+    downloadedAt: null,
+    updatedAt: null,
+    ...overrides,
+  };
+}
+
+function catalogueFixtures() {
+  return [
+    repoEntry({
+      id: 'acme/zeta',
+      description: 'Machine learning toolkit',
+      language: 'Python',
+      stars: 50,
+      downloadedAt: 300,
+      updatedAt: null,
+      tags: ['ai', 'ml'],
+    }),
+    repoEntry({
+      id: 'beta/alpha',
+      description: 'Command line helper',
+      language: 'TypeScript',
+      stars: 500,
+      downloadedAt: 200,
+      updatedAt: 500,
+      tags: ['web', 'cli'],
+      available: false,
+    }),
+    repoEntry({
+      id: 'acme/beta',
+      description: 'Tiny HTTP server',
+      language: 'Go',
+      stars: 500,
+      downloadedAt: 100,
+      updatedAt: 500,
+      tags: ['server', 'cli'],
+    }),
+    repoEntry({
+      id: 'delta/gamma',
+      description: 'No language project',
+      language: null,
+      stars: null,
+      downloadedAt: null,
+      updatedAt: null,
+      tags: ['docs'],
+    }),
+  ];
+}
+
+const ids = (entries) => entries.map((entry) => entry.id);
+
+test('filterCatalogue matches name, owner, language, #tag and description', () => {
+  const entries = catalogueFixtures();
+
+  // Empty queries return a fresh copy of the whole list.
+  const all = filterCatalogue(entries, '');
+  assert.deepEqual(ids(all), ids(entries));
+  assert.notEqual(all, entries);
+  assert.deepEqual(ids(filterCatalogue(entries, '   ')), ids(entries));
+  assert.deepEqual(ids(filterCatalogue(entries, null)), ids(entries));
+  assert.deepEqual(filterCatalogue(null, 'ai'), []);
+
+  assert.deepEqual(ids(filterCatalogue(entries, 'ZETA')), ['acme/zeta']);
+  assert.deepEqual(ids(filterCatalogue(entries, 'beta')), ['beta/alpha', 'acme/beta']);
+  assert.deepEqual(ids(filterCatalogue(entries, 'typescript')), ['beta/alpha']);
+  assert.deepEqual(ids(filterCatalogue(entries, 'command')), ['beta/alpha']);
+  assert.deepEqual(ids(filterCatalogue(entries, '#ai')), ['acme/zeta']);
+  assert.deepEqual(ids(filterCatalogue(entries, '#CLI')), ['beta/alpha', 'acme/beta']);
+  assert.deepEqual(ids(filterCatalogue(entries, '#c')), ['beta/alpha', 'acme/beta']);
+  assert.deepEqual(filterCatalogue(entries, '#missing'), []);
+  assert.deepEqual(ids(filterCatalogue(entries, '#')), ids(entries));
+
+  // Multiple terms are ANDed, including a tag plus a text term.
+  assert.deepEqual(ids(filterCatalogue(entries, 'acme python')), ['acme/zeta']);
+  assert.deepEqual(ids(filterCatalogue(entries, 'cli server')), ['acme/beta']);
+  assert.deepEqual(filterCatalogue(entries, 'acme web'), []);
+
+  // Entries with missing optional fields never throw.
+  assert.deepEqual(ids(filterCatalogue([{ id: 'x/y', fullName: 'x/y' }], 'x')), ['x/y']);
+  assert.equal(entries.length, 4);
+});
+
+test('sortCatalogue supports every mode without mutating the input', () => {
+  const entries = catalogueFixtures();
+  const original = ids(entries);
+
+  assert.equal(DEFAULT_CATALOGUE_SORT, 'downloaded');
+  assert.deepEqual(
+    CATALOGUE_SORTS.map((sort) => [sort.id, sort.label]),
+    [
+      ['downloaded', 'Recent'],
+      ['updated', 'Updated'],
+      ['name', 'Name'],
+      ['stars', 'Stars'],
+      ['language', 'Language'],
+    ],
+  );
+  assert.equal(catalogueSortLabel('downloaded'), 'Recent');
+  assert.equal(catalogueSortLabel('stars'), 'Stars');
+  assert.equal(catalogueSortLabel('bogus'), 'Recent');
+
+  // Recent: downloadedAt descending, nulls last.
+  assert.deepEqual(ids(sortCatalogue(entries)), ['acme/zeta', 'beta/alpha', 'acme/beta', 'delta/gamma']);
+  assert.deepEqual(ids(sortCatalogue(entries, 'downloaded')), ids(sortCatalogue(entries)));
+
+  // Updated: updatedAt desc, ties broken by downloadedAt desc, nulls last.
+  assert.deepEqual(ids(sortCatalogue(entries, 'updated')), ['beta/alpha', 'acme/beta', 'acme/zeta', 'delta/gamma']);
+
+  // Name: case-insensitive alphabetical by fullName.
+  assert.deepEqual(ids(sortCatalogue(entries, 'name')), ['acme/beta', 'acme/zeta', 'beta/alpha', 'delta/gamma']);
+
+  // Stars: descending with a fullName tie-break, missing stars last.
+  assert.deepEqual(ids(sortCatalogue(entries, 'stars')), ['acme/beta', 'beta/alpha', 'acme/zeta', 'delta/gamma']);
+
+  // Language: alphabetical, missing language last, ties by fullName.
+  assert.deepEqual(ids(sortCatalogue(entries, 'language')), ['acme/beta', 'acme/zeta', 'beta/alpha', 'delta/gamma']);
+
+  // Unknown sort ids fall back to the default.
+  assert.deepEqual(ids(sortCatalogue(entries, 'bogus')), ids(sortCatalogue(entries, 'downloaded')));
+  assert.deepEqual(sortCatalogue(null, 'name'), []);
+  assert.deepEqual(original, ['acme/zeta', 'beta/alpha', 'acme/beta', 'delta/gamma'], 'input was not mutated');
+});
+
+test('visibleCatalogue applies the state query and sort together', () => {
+  const catalogue = catalogueFixtures();
+  const base = setCatalogue(createState(), catalogue);
+
+  assert.deepEqual(ids(visibleCatalogue(base)), ['acme/zeta', 'beta/alpha', 'acme/beta', 'delta/gamma']);
+  assert.deepEqual(
+    ids(visibleCatalogue({ ...base, catalogueQuery: '#cli', catalogueSort: 'name' })),
+    ['acme/beta', 'beta/alpha'],
+  );
+  assert.deepEqual(
+    ids(visibleCatalogue({ ...base, catalogueQuery: 'acme', catalogueSort: 'stars' })),
+    ['acme/beta', 'acme/zeta'],
+  );
+  assert.deepEqual(visibleCatalogue({ ...base, catalogueQuery: 'nothing-matches' }), []);
+  assert.deepEqual(ids(visibleCatalogue({ catalogue: catalogue, catalogueSort: 'stars' })), [
+    'acme/beta',
+    'beta/alpha',
+    'acme/zeta',
+    'delta/gamma',
+  ]);
+});
+
+test('catalogue / filters live, Enter applies and Esc reverts the prompt', () => {
+  const catalogue = catalogueFixtures();
+  let state = {
+    ...setCatalogue(createState(), catalogue),
+    view: 'catalogue',
+    catalogueSelected: 2,
+  };
+
+  let result = press(state, '/');
+  assert.equal(result.action, null);
+  assert.deepEqual(result.state.prompt, { type: 'filter', value: '', original: '' });
+  state = result.state;
+
+  // Typing filters the visible list immediately and resets the cursor.
+  for (const ch of '#cli') state = press(state, ch).state;
+  assert.equal(state.prompt.value, '#cli');
+  assert.equal(state.catalogueQuery, '#cli');
+  assert.equal(state.catalogueSelected, 0);
+  assert.deepEqual(ids(visibleCatalogue(state)), ['beta/alpha', 'acme/beta']);
+
+  // Control keys and escape sequences are ignored, not inserted.
+  const ignored = press(state, '\x1b[C', { name: 'right' });
+  assert.equal(ignored.state.prompt.value, '#cli');
+  assert.equal(press(state, '\t', { name: 'tab' }).state, state);
+
+  // Backspace updates the live query as well.
+  state = press(state, '', { name: 'backspace' }).state;
+  assert.equal(state.prompt.value, '#cl');
+  assert.equal(state.catalogueQuery, '#cl');
+
+  // Ctrl+U clears the input and shows everything again.
+  state = press(state, '', { name: 'u', ctrl: true }).state;
+  assert.equal(state.prompt.value, '');
+  assert.equal(state.catalogueQuery, '');
+  assert.equal(state.catalogueSelected, 0);
+
+  // Enter trims the query and closes the prompt.
+  state = press(state, 'x').state;
+  state = press(state, 'y').state;
+  assert.equal(state.catalogueQuery, 'xy');
+  let applied = press(state, '', { name: 'return' });
+  assert.equal(applied.action, null);
+  assert.equal(applied.state.prompt, null);
+  assert.equal(applied.state.catalogueQuery, 'xy');
+  assert.deepEqual(visibleCatalogue(applied.state), []);
+
+  // Reopening / prefills the active query. Esc reverts edits made in the prompt.
+  let reopened = press({ ...applied.state, catalogueQuery: '#cli', catalogueSelected: 1 }, '/');
+  assert.deepEqual(reopened.state.prompt, { type: 'filter', value: '#cli', original: '#cli' });
+  reopened = press(reopened.state, 'x');
+  assert.equal(reopened.state.catalogueQuery, '#clix');
+  const reverted = press(reopened.state, '', { name: 'escape' });
+  assert.equal(reverted.action, null);
+  assert.equal(reverted.state.prompt, null);
+  assert.equal(reverted.state.catalogueQuery, '#cli');
+  assert.equal(reverted.state.catalogueSelected, 0);
+
+  // A query with only spaces is applied as an empty filter.
+  let spaced = press({ ...reopened.state, prompt: { type: 'filter', value: '   ', original: '' } }, '', { name: 'return' });
+  assert.equal(spaced.state.catalogueQuery, '');
+  assert.equal(spaced.state.prompt, null);
+});
+
+test('global Esc clears an active catalogue filter before leaving the tab', () => {
+  const state = {
+    ...setCatalogue(createState(), catalogueFixtures()),
+    view: 'catalogue',
+    catalogueQuery: '#cli',
+    catalogueSelected: 1,
+  };
+  const cleared = press(state, '', { name: 'escape' });
+  assert.equal(cleared.action, null);
+  assert.equal(cleared.state.view, 'catalogue');
+  assert.equal(cleared.state.catalogueQuery, '');
+  assert.equal(cleared.state.catalogueSelected, 0);
+  assert.equal(cleared.state.helpOpen, false);
+
+  // With no filter left, Esc goes back to Trending.
+  const back = press(cleared.state, '', { name: 'escape' });
+  assert.equal(back.action, null);
+  assert.equal(back.state.view, 'trending');
+  // From Trending Esc quits.
+  assert.deepEqual(press(back.state, '', { name: 'escape' }).action, { type: 'quit' });
+});
+
+test('catalogue s cycles sort modes and keeps the same package selected', () => {
+  let state = {
+    ...setCatalogue(createState(), catalogueFixtures()),
+    view: 'catalogue',
+    catalogueSelected: 2, // acme/beta in Recent order
+  };
+  assert.equal(visibleCatalogue(state)[2].id, 'acme/beta');
+
+  const seen = [];
+  for (const expectedSort of ['updated', 'name', 'stars', 'language', 'downloaded']) {
+    const result = press(state, 's');
+    assert.equal(result.action, null);
+    state = result.state;
+    assert.equal(state.catalogueSort, expectedSort);
+    const selected = visibleCatalogue(state)[state.catalogueSelected];
+    assert.equal(selected.id, 'acme/beta', `selection follows the package under ${expectedSort}`);
+    seen.push(state.catalogueSort);
+  }
+  assert.deepEqual(seen, ['updated', 'name', 'stars', 'language', 'downloaded']);
+
+  // Shift+S cycles too and works even when the catalogue is empty.
+  assert.equal(press(state, 'S').state.catalogueSort, 'updated');
+  const empty = press({ ...createState(), view: 'catalogue' }, 's');
+  assert.equal(empty.action, null);
+  assert.equal(empty.state.catalogueSort, 'updated');
+  assert.equal(empty.state.catalogueSelected, 0);
+});
+
+test('catalogue a adds a repository from owner/repo or a GitHub URL', () => {
+  const state = { ...catalogueState(1), view: 'catalogue', catalogueSelected: 0 };
+
+  let result = press(state, 'a');
+  assert.equal(result.action, null);
+  assert.deepEqual(result.state.prompt, { type: 'add', value: '', error: null });
+  let prompt = result.state;
+
+  // Invalid input keeps the prompt open with an error.
+  for (const ch of 'not a repo') prompt = press(prompt, ch).state;
+  assert.equal(prompt.prompt.value, 'not a repo');
+  const rejected = press(prompt, '', { name: 'return' });
+  assert.equal(rejected.action, null);
+  assert.equal(rejected.state.prompt.value, 'not a repo');
+  assert.match(rejected.state.prompt.error, /Use owner\/repo/);
+
+  // Typing again clears the error.
+  prompt = press(rejected.state, '!');
+  assert.equal(prompt.state.prompt.error, null);
+  assert.equal(prompt.state.prompt.value, 'not a repo!');
+
+  // A valid owner/repo closes the prompt and emits add-repo.
+  prompt = { ...prompt.state, prompt: { ...prompt.state.prompt, value: '  microsoft/vscode  ' } };
+  const added = press(prompt, '', { name: 'return' });
+  assert.equal(added.state.prompt, null);
+  assert.deepEqual(added.action, {
+    type: 'add-repo',
+    repo: {
+      owner: 'microsoft',
+      name: 'vscode',
+      fullName: 'microsoft/vscode',
+      url: 'https://github.com/microsoft/vscode',
+    },
+  });
+
+  // A full GitHub URL (with .git) is accepted too.
+  const urlPrompt = { ...state, prompt: { type: 'add', value: 'https://github.com/acme/widget.git', error: null } };
+  assert.deepEqual(press(urlPrompt, '', { name: 'enter' }).action, {
+    type: 'add-repo',
+    repo: {
+      owner: 'acme',
+      name: 'widget',
+      fullName: 'acme/widget',
+      url: 'https://github.com/acme/widget',
+    },
+  });
+
+  // Empty input is rejected as well, and Esc cancels without an action.
+  const empty = press({ ...state, prompt: { type: 'add', value: '   ', error: null } }, '', { name: 'return' });
+  assert.equal(empty.action, null);
+  assert.match(empty.state.prompt.error, /Enter owner\/repo/);
+  const cancelled = press(prompt, '', { name: 'escape' });
+  assert.equal(cancelled.action, null);
+  assert.equal(cancelled.state.prompt, null);
+
+  // Backspace, Ctrl+U and the 300-character cap all apply to the add prompt.
+  let editing = { ...state, prompt: { type: 'add', value: 'abc', error: null } };
+  editing = press(editing, '', { name: 'backspace' }).state;
+  assert.equal(editing.prompt.value, 'ab');
+  editing = press(editing, '', { name: 'u', ctrl: true }).state;
+  assert.equal(editing.prompt.value, '');
+  const long = press({ ...state, prompt: { type: 'add', value: 'a'.repeat(300), error: null } }, 'b').state;
+  assert.equal(long.prompt.value.length, 300);
+
+  // '?' is ordinary text inside a prompt, not the help shortcut.
+  const question = press({ ...state, prompt: { type: 'add', value: '', error: null } }, '?');
+  assert.equal(question.state.helpOpen, false);
+  assert.equal(question.state.prompt.value, '?');
+});
+
+test('catalogue d/R re-download a missing package and point at u for present ones', () => {
+  const catalogue = catalogueFixtures();
+  const state = { ...setCatalogue(createState(), catalogue), view: 'catalogue', catalogueSelected: 1 };
+  const missing = visibleCatalogue(state)[1];
+  assert.equal(missing.id, 'beta/alpha');
+  assert.equal(missing.available, false);
+
+  for (const key of ['d', 'R']) {
+    const asked = press(state, key);
+    assert.equal(asked.action, null);
+    assert.deepEqual(asked.state.prompt, { type: 'download', repo: missing, choice: 'yes' });
+    const confirmed = press(asked.state, 'y');
+    assert.equal(confirmed.state.prompt, null);
+    assert.deepEqual(confirmed.action, { type: 'download', repo: missing });
+    // Enter activates the default Yes button as well.
+    assert.deepEqual(press(asked.state, '', { name: 'return' }).action, { type: 'download', repo: missing });
+  }
+
+  // An entry that is still on disk is not downloaded again: notice + u hint.
+  const present = { ...state, catalogueSelected: 0 };
+  for (const key of ['d', 'R']) {
+    const result = press(present, key);
+    assert.equal(result.action.type, 'notice');
+    assert.equal(result.action.tone, 'info');
+    assert.equal(result.action.text, 'acme/zeta is already downloaded — press u to update it.');
+    assert.equal(result.state, present);
+  }
+
+  // Shift+R does not fall through to another view action.
+  assert.equal(press(state, 'r').action.type, 'refresh-catalogue');
+});
+
+/* -------------------------------------------------------------------------- */
+/* Help overlay                                                                */
+/* -------------------------------------------------------------------------- */
+
+test('? opens the modal help overlay and ?/q/Esc close it', () => {
+  for (const view of ['trending', 'catalogue', 'downloads']) {
+    const base = { ...readyState(3), view };
+    const opened = press(base, '?');
+    assert.equal(opened.action, null);
+    assert.equal(opened.state.helpOpen, true);
+    assert.equal(opened.state.helpScroll, 0);
+    assert.equal(opened.state.view, view, 'opening help keeps the view');
+
+    // Help is modal: unrelated keys do not reach the view or close the overlay.
+    for (const [str, key] of [['x', {}], ['D', {}], ['', { name: 'tab' }], ['r', {}], ['n', {}]]) {
+      const modal = press(opened.state, str, key);
+      assert.equal(modal.action, null, `${str || key.name} is swallowed by help`);
+      assert.equal(modal.state, opened.state);
+    }
+
+    // ?, q and Esc each close it and reset the scroll.
+    const scrolled = press(opened.state, 'j').state;
+    assert.equal(scrolled.helpScroll, 1);
+    for (const [str, key, label] of [['?', {}, '?'], ['q', {}, 'q'], ['Q', {}, 'Q'], ['', { name: 'escape' }, 'Esc']]) {
+      const closed = press(scrolled, str, key);
+      assert.equal(closed.action, null, `${label} does not quit`);
+      assert.equal(closed.state.helpOpen, false);
+      assert.equal(closed.state.helpScroll, 0);
+      assert.equal(closed.state.view, view);
+      assert.equal(closed.state.selected, base.selected);
+    }
+  }
+});
+
+test('help scrolls with j/k, arrows, PgUp/PgDn, g/G, Home/End and space', () => {
+  const open = press(readyState(2), '?').state;
+
+  assert.equal(press(open, 'j').state.helpScroll, 1);
+  assert.equal(press(press(open, 'j').state, 'J').state.helpScroll, 2);
+  assert.equal(press(open, '', { name: 'down' }).state.helpScroll, 1);
+  assert.equal(press(open, 'k').state.helpScroll, 0, 'k clamps at the top');
+  assert.equal(press(press(open, 'j').state, '', { name: 'up' }).state.helpScroll, 0);
+
+  assert.equal(press(open, '', { name: 'pagedown' }).state.helpScroll, 10);
+  assert.equal(press(open, '', { name: 'right' }).state.helpScroll, 10);
+  assert.equal(press(open, 'l').state.helpScroll, 10);
+  assert.equal(press(open, ' ').state.helpScroll, 10);
+  const ten = press(open, '', { name: 'pagedown' }).state;
+  assert.equal(press(ten, '', { name: 'pageup' }).state.helpScroll, 0);
+  assert.equal(press(ten, '', { name: 'left' }).state.helpScroll, 0);
+  assert.equal(press(ten, 'h').state.helpScroll, 0);
+  assert.equal(press(press(ten, '', { name: 'pagedown' }).state, 'H').state.helpScroll, 10);
+  assert.equal(press(ten, 'k').state.helpScroll, 9);
+
+  assert.equal(press(ten, 'G').state.helpScroll, 100000);
+  assert.equal(press(ten, '', { name: 'end' }).state.helpScroll, 100000);
+  assert.equal(press(ten, 'g').state.helpScroll, 0);
+  assert.equal(press(ten, '', { name: 'home' }).state.helpScroll, 0);
+
+  // Ctrl+C still quits from help.
+  assert.deepEqual(press(open, '', { name: 'c', ctrl: true }).action, { type: 'quit' });
+});
+
+test('help is opened before prompts, and prompts receive keys while help is closed', () => {
+  const promptState = {
+    ...catalogueState(2),
+    view: 'catalogue',
+    prompt: { type: 'add', value: '', error: null },
+  };
+  const typed = press(promptState, '?');
+  assert.equal(typed.state.helpOpen, false);
+  assert.equal(typed.state.prompt.value, '?');
+
+  // When both flags are set, help wins.
+  const both = { ...promptState, helpOpen: true };
+  const result = press(both, 'x');
+  assert.equal(result.state.prompt.value, '', 'help does not edit the underlying prompt');
+  assert.equal(result.action, null);
+  const closed = press(both, '', { name: 'escape' });
+  assert.equal(closed.state.helpOpen, false);
+  assert.notEqual(closed.state.prompt, null, 'closing help leaves the prompt intact');
+});
+
+/* -------------------------------------------------------------------------- */
+/* Topic search (Trending "s") and lazy paging                                 */
+/* -------------------------------------------------------------------------- */
+
+function topicItems(count, offset = 0) {
+  return makeItems(count, offset).map((item) => ({
+    ...item,
+    periodStars: null,
+    forks: null,
+    periodWord: 'stars',
+    topic: 'ai',
+  }));
+}
+
+function topicReadyState({
+  slug = 'ai',
+  query = '#AI',
+  count = 5,
+  selected = 0,
+  exhausted,
+  pagesFetched = 1,
+} = {}) {
+  let state = readyState(3);
+  state = topicSearchRequested(state, { slug, query });
+  state = topicFetchStarted(state, { slug, query });
+  state = topicFetchSucceeded(state, {
+    slug,
+    items: topicItems(count),
+    fetchedAt: 2_000_000,
+    pagesFetched,
+    ...(exhausted === undefined ? {} : { exhausted }),
+  });
+  return { ...state, selected };
+}
+
+test('s opens the topic prompt, validates the tag and requests a topic fetch', () => {
+  let result = press(readyState(3), 's');
+  assert.equal(result.action, null);
+  assert.deepEqual(result.state.prompt, { type: 'topic', value: '', error: null });
+  let state = result.state;
+
+  // Enter on an empty or symbol-only tag keeps the prompt open with an error.
+  const empty = press(state, '', { name: 'return' });
+  assert.equal(empty.action, null);
+  assert.match(empty.state.prompt.error, /Type a topic tag/);
+  assert.equal(empty.state.topic.active, false);
+
+  state = { ...empty.state, prompt: { ...empty.state.prompt, value: '!!!' } };
+  const invalid = press(state, '', { name: 'return' });
+  assert.equal(invalid.action, null);
+  assert.match(invalid.state.prompt.error, /Type a topic tag/);
+  assert.equal(invalid.state.topic.active, false);
+
+  // Typing clears the error; Esc cancels.
+  const edited = press(empty.state, 'a');
+  assert.equal(edited.state.prompt.error, null);
+  assert.equal(edited.state.prompt.value, 'a');
+  const cancelled = press(edited.state, '', { name: 'escape' });
+  assert.equal(cancelled.action, null);
+  assert.equal(cancelled.state.prompt, null);
+
+  // A typed tag is normalised to a slug but the raw query is kept for the prompt.
+  let typed = { ...readyState(3), prompt: { type: 'topic', value: '', error: null } };
+  for (const ch of '#AI Agents') typed = press(typed, ch).state;
+  assert.equal(typed.prompt.value, '#AI Agents');
+  const submitted = press(typed, '', { name: 'return' });
+  assert.equal(submitted.state.prompt, null);
+  assert.deepEqual(submitted.action, {
+    type: 'fetch-topic',
+    slug: 'ai-agents',
+    query: '#AI Agents',
+    force: false,
+  });
+  assert.equal(submitted.state.topic.active, true);
+  assert.equal(submitted.state.topic.slug, 'ai-agents');
+  assert.equal(submitted.state.topic.query, '#AI Agents');
+  assert.equal(submitted.state.topic.loading, false);
+  assert.deepEqual(submitted.state.topic.items, []);
+  assert.equal(submitted.state.selected, 0);
+
+  // Ctrl+U clears the prompt and the 50-character cap applies.
+  let editing = { ...readyState(3), prompt: { type: 'topic', value: 'abc', error: null } };
+  editing = press(editing, '', { name: 'backspace' }).state;
+  assert.equal(editing.prompt.value, 'ab');
+  editing = press(editing, '', { name: 'u', ctrl: true }).state;
+  assert.equal(editing.prompt.value, '');
+  const long = press({ ...readyState(3), prompt: { type: 'topic', value: 'a'.repeat(50), error: null } }, 'b');
+  assert.equal(long.state.prompt.value.length, 50);
+});
+
+test('topic fetch lifecycle helpers update only the matching topic', () => {
+  const fresh = createTopicState();
+  assert.deepEqual(fresh, {
+    active: false,
+    slug: '',
+    query: '',
+    items: [],
+    fetchedAt: null,
+    loading: false,
+    error: null,
+    loadingMore: false,
+    moreError: null,
+    pagesFetched: 0,
+    exhausted: false,
+  });
+
+  let state = topicSearchRequested(createState(), { slug: 'ai', query: 'AI' });
+  assert.equal(state.topic.active, true);
+  assert.equal(state.topic.slug, 'ai');
+  assert.equal(state.topic.query, 'AI');
+
+  state = topicFetchStarted(state, { slug: 'ai', query: 'AI' });
+  assert.equal(state.topic.loading, true);
+  assert.equal(state.topic.error, null);
+  assert.equal(state.topic.loadingMore, false);
+  assert.equal(state.topic.exhausted, false);
+  assert.equal(state.topic.pagesFetched, 0);
+
+  // Results for a different tag are ignored.
+  assert.equal(topicFetchSucceeded(state, { slug: 'other', items: topicItems(2) }), state);
+  assert.equal(topicFetchFailed(state, { slug: 'other', error: 'nope' }), state);
+
+  state = { ...state, selected: 9 };
+  const short = topicFetchSucceeded(state, {
+    slug: 'ai',
+    items: topicItems(5),
+    fetchedAt: 1234,
+  });
+  assert.equal(short.topic.loading, false);
+  assert.equal(short.topic.fetchedAt, 1234);
+  assert.equal(short.topic.items.length, 5);
+  assert.equal(short.topic.pagesFetched, 1);
+  assert.equal(short.topic.exhausted, true, 'a short first page means there are no more pages');
+  assert.equal(short.selected, 4, 'selection is clamped to the new list');
+
+  const full = topicFetchSucceeded(state, {
+    slug: 'ai',
+    items: topicItems(TOPIC_PAGE_SIZE),
+    fetchedAt: 1234,
+  });
+  assert.equal(full.topic.exhausted, false, 'a full page of 20 may have more pages');
+  assert.equal(full.selected, 9);
+
+  const explicit = topicFetchSucceeded(state, {
+    slug: 'ai',
+    items: topicItems(TOPIC_PAGE_SIZE),
+    fetchedAt: 1234,
+    pagesFetched: 3,
+    exhausted: true,
+  });
+  assert.equal(explicit.topic.pagesFetched, 3);
+  assert.equal(explicit.topic.exhausted, true);
+
+  // A refresh for the same tag keeps the old items visible until results land.
+  const retained = topicFetchStarted({ ...full, selected: 12 }, { slug: 'ai', query: 'AI' });
+  assert.equal(retained.topic.loading, true);
+  assert.equal(retained.topic.items.length, TOPIC_PAGE_SIZE);
+  assert.equal(retained.selected, 12);
+
+  const failed = topicFetchFailed({ ...full, topic: { ...full.topic, loadingMore: true } }, { slug: 'ai', error: 'boom' });
+  assert.equal(failed.topic.loading, false);
+  assert.equal(failed.topic.loadingMore, false);
+  assert.equal(failed.topic.error, 'boom');
+  assert.equal(failed.topic.items.length, TOPIC_PAGE_SIZE, 'stale results stay cached on failure');
+  assert.equal(topicFetchFailed(full, { slug: 'ai' }).topic.error, 'Unknown error');
+});
+
+test('appendMoreTopic helpers merge, rank, track pages and clamp selection', () => {
+  const base = topicReadyState({ count: 20, selected: 23, pagesFetched: 2, exhausted: false });
+  assert.equal(base.topic.exhausted, false);
+
+  // Inactive or mismatched topics ignore appended pages.
+  const inactive = { ...base, topic: { ...base.topic, active: false } };
+  assert.equal(appendMoreTopicSucceeded(inactive, { slug: 'ai', items: topicItems(2) }), inactive);
+  assert.equal(appendMoreTopicSucceeded(base, { slug: 'other', items: topicItems(2) }), base);
+  assert.equal(appendMoreTopicFailed(base, { slug: 'other', error: 'x' }), base);
+
+  const incoming = [
+    { ...topicItems(1, 19)[0], fullName: 'OWNER/REPO-20', rank: 99 }, // duplicate, different case/rank
+    ...topicItems(2, 20),
+  ];
+  const appended = appendMoreTopicSucceeded(base, {
+    slug: 'ai',
+    items: incoming,
+    pagesFetched: 3,
+    exhausted: true,
+  });
+  assert.equal(appended.topic.items.length, 22);
+  assert.equal(appended.selected, 21, 'selection clamps to the last appended item');
+  assert.deepEqual(appended.topic.items.map((item) => item.rank), Array.from({ length: 22 }, (_, i) => i + 1));
+  assert.equal(appended.topic.items[19].fullName, 'owner/repo-20', 'the original entry wins');
+  assert.equal(appended.topic.pagesFetched, 3);
+  assert.equal(appended.topic.loadingMore, false);
+  assert.equal(appended.topic.moreError, null);
+  assert.equal(appended.topic.exhausted, true);
+
+  // pagesFetched never moves backwards, and exhausted never resets to false.
+  const lower = appendMoreTopicSucceeded(
+    { ...base, selected: 5, topic: { ...base.topic, loadingMore: true, moreError: 'old', exhausted: true } },
+    { slug: 'ai', items: topicItems(1, 20), pagesFetched: 1, exhausted: false },
+  );
+  assert.equal(lower.topic.pagesFetched, 2);
+  assert.equal(lower.topic.exhausted, true);
+  assert.equal(lower.topic.loadingMore, false);
+  assert.equal(lower.topic.moreError, null);
+  assert.equal(lower.selected, 5);
+
+  // Non-finite pagesFetched leaves the previous count alone.
+  const samePages = appendMoreTopicSucceeded(base, { slug: 'ai', items: [], pagesFetched: 'nope' });
+  assert.equal(samePages.topic.pagesFetched, 2);
+  assert.equal(samePages.topic.items.length, 20);
+
+  const failed = appendMoreTopicFailed(
+    { ...base, topic: { ...base.topic, loadingMore: true } },
+    { slug: 'ai', error: 'timeout' },
+  );
+  assert.equal(failed.selected, 19, 'pending selection falls back to the last loaded item');
+  assert.equal(failed.topic.loadingMore, false);
+  assert.equal(failed.topic.moreError, 'timeout');
+  assert.equal(failed.topic.items.length, 20);
+  assert.equal(
+    appendMoreTopicFailed({ ...base, topic: { ...base.topic, loadingMore: true } }, { slug: 'ai' }).topic.moreError,
+    'Could not load more repositories.',
+  );
+});
+
+test('closeTopic and currentTrendingSource switch between the topic and period lists', () => {
+  const idle = readyState(3);
+  assert.equal(closeTopic(idle), idle, 'closing an inactive topic is a no-op');
+  assert.equal(currentTrendingSource(idle).isTopic, false);
+  assert.equal(currentTrendingSource(idle).items.length, 3);
+
+  const active = topicReadyState({ count: 4, selected: 2 });
+  const source = currentTrendingSource(active);
+  assert.equal(source.isTopic, true);
+  assert.equal(source.slug, 'ai');
+  assert.equal(source.items.length, 4);
+
+  const closed = closeTopic(active);
+  assert.equal(closed.topic.active, false);
+  assert.equal(closed.topic.slug, 'ai', 'the last search is remembered for the next s prompt');
+  assert.equal(closed.topic.items.length, 4);
+  assert.equal(closed.selected, 2, 'closing does not move the cursor');
+  assert.equal(currentTrendingSource(closed).isTopic, false);
+  assert.equal(currentTrendingSource(closed).items.length, 3);
+
+  // The fallback source has the same shape as a cache entry.
+  const emptySource = currentTrendingSource({ period: 'daily', cache: {} });
+  assert.equal(emptySource.isTopic, false);
+  assert.deepEqual(emptySource.items, []);
+  assert.equal(emptySource.loadingMore, false);
+  assert.deepEqual(emptySource.languagesFetched, []);
+});
+
+test('topic mode drives navigation, download, refresh, prompt prefill and periods', () => {
+  const base = topicReadyState({ count: 15, selected: 2 });
+  const items = base.topic.items;
+
+  // Navigation uses the topic items.
+  assert.equal(press(base, 'j').state.selected, 3);
+  assert.equal(press(base, 'k').state.selected, 1);
+  assert.equal(press(base, 'l').state.selected, 12);
+  assert.equal(press(base, '', { name: 'left' }).state.selected, 2);
+  assert.equal(press(base, 'G').state.selected, 14);
+  assert.equal(press(base, 'g').state.selected, 0);
+
+  // Enter opens the topic repository and d asks to download it.
+  assert.deepEqual(press(base, '', { name: 'return' }).action, {
+    type: 'open',
+    url: items[2].url,
+    fullName: items[2].fullName,
+  });
+  const download = press(base, 'd');
+  assert.equal(download.action, null);
+  assert.equal(download.state.prompt.type, 'download');
+  assert.equal(download.state.prompt.repo, items[2]);
+
+  // r refreshes the same topic and s prefills the active query.
+  assert.deepEqual(press(base, 'r').action, {
+    type: 'fetch-topic',
+    slug: 'ai',
+    query: '#AI',
+    force: true,
+  });
+  const prompt = press(base, 's');
+  assert.equal(prompt.action, null);
+  assert.deepEqual(prompt.state.prompt, { type: 'topic', value: '#AI', error: null });
+
+  // Picking a period leaves the topic and requests the normal list.
+  const weekly = press(base, '2');
+  assert.equal(weekly.state.period, 'weekly');
+  assert.equal(weekly.state.selected, 0);
+  assert.equal(weekly.state.topic.active, false);
+  assert.deepEqual(weekly.action, { type: 'fetch', period: 'weekly', force: false });
+
+  const cycled = press(base, 't');
+  assert.equal(cycled.state.period, 'weekly');
+  assert.equal(cycled.state.topic.active, false);
+  assert.deepEqual(cycled.action, { type: 'fetch', period: 'weekly', force: false });
+
+  // Esc leaves the topic without quitting; a second Esc from Trending quits.
+  const left = press(base, '', { name: 'escape' });
+  assert.equal(left.action, null);
+  assert.equal(left.state.topic.active, false);
+  assert.deepEqual(press(left.state, '', { name: 'escape' }).action, { type: 'quit' });
+
+  // Other period keys and the help shortcut still work while a topic is active.
+  assert.equal(press({ ...base, period: 'weekly' }, '1').state.period, 'daily');
+  assert.equal(press(base, '?').state.helpOpen, true);
+});
+
+test('paging past the last loaded trending page requests the next languages', () => {
+  const state = readyState(10, { selected: 0 });
+  let result = press(state, 'l');
+  assert.equal(result.state.selected, 10);
+  assert.deepEqual(result.action, {
+    type: 'fetch-more',
+    period: 'daily',
+    languages: ['python', 'typescript', 'javascript'],
+  });
+  assert.equal(result.state.cache.daily.loadingMore, true);
+  assert.equal(result.state.cache.daily.moreError, null);
+  assert.equal(result.state.cache.daily.items.length, 10, 'the target row waits for data');
+
+  // Pending navigation: down is ignored, up lands on the last loaded item.
+  assert.equal(press(result.state, 'j').state, result.state);
+  const up = press(result.state, 'k');
+  assert.equal(up.action, null);
+  assert.equal(up.state.selected, 9);
+  const pendingLeft = press(result.state, 'h');
+  assert.equal(pendingLeft.action, null);
+  assert.equal(pendingLeft.state.selected, 0, 'back to page 1, same offset');
+
+  // The first batch arrives: 10 new entries and three languages recorded.
+  let loaded = appendMoreSucceeded(result.state, 'daily', {
+    items: makeItems(10, 10),
+    languages: ['Python', 'typescript', 'javascript', 'python'],
+    exhausted: false,
+  });
+  assert.equal(loaded.cache.daily.items.length, 20);
+  assert.equal(loaded.selected, 10, 'the pending row is now valid');
+  assert.equal(loaded.cache.daily.loadingMore, false);
+  assert.deepEqual(loaded.cache.daily.languagesFetched, ['python', 'typescript', 'javascript']);
+  assert.equal(loaded.cache.daily.exhausted, false);
+
+  // Next batch skips the languages already fetched.
+  result = press(loaded, 'l');
+  assert.equal(result.state.selected, 20);
+  assert.deepEqual(result.action.languages, ['go', 'rust', 'java']);
+  loaded = appendMoreSucceeded(result.state, 'daily', {
+    items: makeItems(5, 20),
+    languages: result.action.languages,
+    exhausted: false,
+  });
+  assert.equal(loaded.cache.daily.items.length, 25);
+  assert.deepEqual(loaded.cache.daily.languagesFetched, [
+    'python',
+    'typescript',
+    'javascript',
+    'go',
+    'rust',
+    'java',
+  ]);
+  assert.equal(loaded.selected, 20, 'landed on page 3, offset 0');
+
+  result = press(loaded, 'l');
+  assert.deepEqual(result.action.languages, ['c++', 'c#', 'php']);
+});
+
+test('lazy trending paging respects loading, exhausted and fully-fetched guards', () => {
+  const base = readyState(10, { selected: 0 });
+
+  // Already loadingMore: no duplicate action.
+  const pending = press(base, 'l').state;
+  const again = press(pending, 'l');
+  assert.equal(again.action, null);
+  assert.equal(again.state, pending);
+
+  // Entry is loading a fresh list: no lazy fetch.
+  const loadingBase = fetchStarted(base, 'daily');
+  const loading = press(loadingBase, 'l');
+  assert.equal(loading.action, null);
+  assert.equal(loading.state, loadingBase);
+
+  // Exhausted: moving forward on the last page does nothing.
+  const exhaustedBase = readyState(10, { selected: 0 });
+  const exhausted = appendMoreSucceeded(exhaustedBase, 'daily', {
+    items: [],
+    languages: ['python'],
+    exhausted: true,
+  });
+  const lastPage = press(exhausted, 'l');
+  assert.equal(lastPage.action, null);
+  assert.equal(lastPage.state.selected, 0, 'never leaves the last loaded page');
+  assert.equal(lastPage.state.cache.daily.exhausted, true);
+
+  // Every language already fetched: also a no-op.
+  const fetchedAll = {
+    ...base,
+    cache: { ...base.cache, daily: { ...base.cache.daily, languagesFetched: [...TRENDING_LANGUAGES] } },
+  };
+  const noneLeft = press(fetchedAll, 'l');
+  assert.equal(noneLeft.action, null);
+  assert.equal(noneLeft.state, fetchedAll);
+
+  // An exhausted flag survives later non-exhausted batches.
+  const kept = appendMoreSucceeded(exhausted, 'daily', {
+    items: makeItems(2, 10),
+    languages: ['go'],
+    exhausted: false,
+  });
+  assert.equal(kept.cache.daily.exhausted, true);
+});
+
+test('appendMore trending helpers merge, track languages and clamp selection', () => {
+  const base = readyState(5, { selected: 2 });
+
+  assert.equal(appendMoreStarted(base, 'bogus'), base);
+  const started = appendMoreStarted(base, 'daily');
+  assert.equal(started.cache.daily.loadingMore, true);
+  assert.equal(started.cache.daily.moreError, null);
+  assert.equal(appendMoreStarted(started, 'daily'), started, 'already loading more');
+
+  const incoming = [
+    ...makeItems(2, 3), // repo-4 and repo-5 (repo-5 already exists too)
+    { ...makeItems(1, 4)[0], fullName: 'OWNER/REPO-5', rank: 77 }, // duplicate, different case
+    ...makeItems(2, 5), // repo-6 and repo-7
+  ];
+  const succeeded = appendMoreSucceeded(started, 'daily', {
+    items: incoming,
+    languages: ['Rust', 'rust', 'GO'],
+  });
+  assert.deepEqual(
+    succeeded.cache.daily.items.map((item) => item.fullName),
+    ['owner/repo-1', 'owner/repo-2', 'owner/repo-3', 'owner/repo-4', 'owner/repo-5', 'owner/repo-6', 'owner/repo-7'],
+  );
+  assert.deepEqual(
+    succeeded.cache.daily.items.map((item) => item.rank),
+    [1, 2, 3, 4, 5, 6, 7],
+  );
+  assert.deepEqual(succeeded.cache.daily.languagesFetched, ['rust', 'go']);
+  assert.equal(succeeded.cache.daily.loadingMore, false);
+  assert.equal(succeeded.cache.daily.moreError, null);
+  assert.equal(succeeded.cache.daily.exhausted, false);
+
+  // Languages already fetched are not added twice.
+  const more = appendMoreSucceeded(succeeded, 'daily', {
+    items: [],
+    languages: ['go', 'RUST', 'python'],
+  });
+  assert.deepEqual(more.cache.daily.languagesFetched, ['rust', 'go', 'python']);
+
+  // Pending selection beyond the merged list is clamped on the active period.
+  const clamped = appendMoreSucceeded({ ...started, selected: 99 }, 'daily', {
+    items: makeItems(1, 10),
+    languages: [],
+  });
+  assert.equal(clamped.selected, 5, 'clamped to the last item (6 total)');
+  assert.equal(clamped.cache.daily.items.length, 6);
+
+  // Another period's selection is untouched.
+  const other = appendMoreSucceeded({ ...started, period: 'weekly', selected: 99 }, 'daily', { items: [] });
+  assert.equal(other.selected, 99);
+  assert.equal(appendMoreSucceeded(base, 'bogus', { items: [] }), base);
+
+  const failed = appendMoreFailed(
+    { ...started, selected: 99, cache: { ...started.cache, daily: { ...started.cache.daily, loadingMore: true } } },
+    'daily',
+    'boom',
+  );
+  assert.equal(failed.cache.daily.loadingMore, false);
+  assert.equal(failed.cache.daily.moreError, 'boom');
+  assert.equal(failed.selected, 4, 'pending selection returns to the last loaded item');
+  assert.equal(appendMoreFailed(base, 'bogus', 'x'), base);
+  const defaultError = appendMoreFailed(base, 'daily');
+  assert.equal(defaultError.cache.daily.moreError, 'Could not load more repositories.');
+  assert.equal(defaultError.cache.daily.loadingMore, false);
+
+  // Cancelling an aborted lazy batch clears its loading state without an error.
+  const cancelled = appendMoreCancelled({ ...started, selected: 5 }, 'daily');
+  assert.equal(cancelled.cache.daily.loadingMore, false);
+  assert.equal(cancelled.cache.daily.moreError, null);
+  assert.equal(cancelled.cache.daily.items.length, 5);
+  assert.equal(cancelled.selected, 4, 'a pending selection returns to the last loaded item');
+  assert.equal(appendMoreCancelled(cancelled, 'daily'), cancelled, 'already idle');
+  assert.equal(appendMoreCancelled(base, 'bogus'), base);
+  const otherPeriod = appendMoreCancelled({ ...started, period: 'weekly', selected: 9 }, 'daily');
+  assert.equal(otherPeriod.cache.daily.loadingMore, false);
+  assert.equal(otherPeriod.selected, 9, 'another period selection is untouched');
+
+  // fetchStarted clears pending more state; fetchSucceeded resets the extras.
+  const stale = {
+    ...base,
+    cache: {
+      ...base.cache,
+      daily: {
+        ...base.cache.daily,
+        loadingMore: true,
+        moreError: 'old',
+        exhausted: true,
+        languagesFetched: ['python'],
+      },
+    },
+  };
+  const refreshed = fetchStarted(stale, 'daily');
+  assert.equal(refreshed.cache.daily.loading, true);
+  assert.equal(refreshed.cache.daily.loadingMore, false);
+  assert.equal(refreshed.cache.daily.moreError, null);
+  const fresh = fetchSucceeded(refreshed, 'daily', { items: makeItems(3), fetchedAt: 5 });
+  assert.equal(fresh.cache.daily.loading, false);
+  assert.equal(fresh.cache.daily.loadingMore, false);
+  assert.equal(fresh.cache.daily.moreError, null);
+  assert.equal(fresh.cache.daily.exhausted, false);
+  assert.deepEqual(fresh.cache.daily.languagesFetched, []);
+  assert.equal(fresh.selected, 2, 'selection clamped to the refreshed list');
+});
+
+test('topic paging past the last loaded page requests the next two topic pages', () => {
+  const base = topicReadyState({
+    count: TOPIC_PAGE_SIZE,
+    selected: 13,
+    pagesFetched: 1,
+    exhausted: false,
+  });
+
+  // Page 2 is already loaded; l from it asks for pages 2 and 3.
+  let result = press(base, 'l');
+  assert.equal(result.state.selected, 23, 'targets page 3, offset 3');
+  assert.equal(result.state.topic.loadingMore, true);
+  assert.equal(result.state.topic.moreError, null);
+  assert.deepEqual(result.action, {
+    type: 'fetch-more-topic',
+    slug: 'ai',
+    query: '#AI',
+    pages: [2, 3],
+  });
+
+  // While loading, forward navigation no-ops; up/left fall back to loaded rows.
+  assert.equal(press(result.state, 'l').state, result.state);
+  assert.equal(press(result.state, 'j').state, result.state);
+  assert.equal(press(result.state, 'k').state.selected, 19);
+  const back = press(result.state, 'h');
+  assert.equal(back.action, null);
+  assert.equal(back.state.selected, 13, 'back to page 2, same offset');
+
+  // Append the two pages; the pending target row is now within range.
+  const loaded = appendMoreTopicSucceeded(result.state, {
+    slug: 'ai',
+    items: topicItems(25, 20),
+    pagesFetched: 4,
+    exhausted: false,
+  });
+  assert.equal(loaded.topic.items.length, 45);
+  assert.equal(loaded.selected, 23);
+  assert.equal(loaded.topic.pagesFetched, 4);
+  assert.equal(loaded.topic.loadingMore, false);
+  assert.equal(loaded.topic.exhausted, false);
+
+  // A newer pagesFetched count drives the next batch (5 and 6).
+  const next = press({ ...loaded, selected: 43 }, 'l');
+  assert.deepEqual(next.action.pages, [5, 6]);
+  assert.equal(next.state.selected, 53);
+
+  // Once exhausted, l on the final page is inert.
+  const done = appendMoreTopicSucceeded(next.state, {
+    slug: 'ai',
+    items: topicItems(3, 45),
+    pagesFetched: 6,
+    exhausted: true,
+  });
+  assert.equal(done.topic.exhausted, true);
+  const endState = { ...done, selected: done.topic.items.length - 1 };
+  const atEnd = press(endState, 'l');
+  assert.equal(atEnd.action, null);
+  assert.equal(atEnd.state, endState);
 });

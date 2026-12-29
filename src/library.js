@@ -51,6 +51,67 @@ export function repoDir(libraryDir, owner, name) {
   return path.join(libraryDir, owner, name);
 }
 
+/**
+ * Parse a typed repository reference. Accepts "owner/repo", optionally
+ * prefixed with github.com, or a full GitHub URL (with or without ".git" and
+ * a trailing slash). Anything else is rejected.
+ *
+ * @param {string} input
+ * @returns {{ok: true, repo: {owner: string, name: string, fullName: string, url: string}} | {ok: false, error: string}}
+ */
+export function parseRepoInput(input) {
+  const raw = String(input ?? '').trim();
+  if (!raw) return { ok: false, error: 'Enter owner/repo or a GitHub URL.' };
+  if (raw.length > 300) return { ok: false, error: 'That repository reference is too long.' };
+
+  const urlLike = /^(?:https?:\/\/)?(?:www\.)?github\.com\//i.test(raw);
+  let owner = '';
+  let name = '';
+  if (urlLike) {
+    let url;
+    try {
+      url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    } catch {
+      return { ok: false, error: 'That does not look like a GitHub repository URL.' };
+    }
+    const host = url.hostname.toLowerCase();
+    if (host !== 'github.com' && host !== 'www.github.com') {
+      return { ok: false, error: 'Only github.com repositories can be added.' };
+    }
+    const parts = url.pathname.split('/').filter(Boolean);
+    if (parts.length !== 2) {
+      return { ok: false, error: 'Use a repository URL like https://github.com/owner/repo.' };
+    }
+    [owner, name] = parts;
+  } else {
+    const trimmed = raw.replace(/\/+$/, '');
+    const parts = trimmed.split('/');
+    if (parts.length !== 2) {
+      return { ok: false, error: 'Use owner/repo (for example microsoft/vscode).' };
+    }
+    [owner, name] = parts;
+  }
+
+  owner = owner.trim();
+  name = name.trim();
+  if (name.toLowerCase().endsWith('.git')) name = name.slice(0, -4);
+  if (!isSafeSegment(owner) || !isSafeSegment(name)) {
+    return {
+      ok: false,
+      error: 'Owner and repository names may only contain letters, digits, ".", "_" and "-".',
+    };
+  }
+  return {
+    ok: true,
+    repo: {
+      owner,
+      name,
+      fullName: `${owner}/${name}`,
+      url: `https://github.com/${owner}/${name}`,
+    },
+  };
+}
+
 function isInside(root, target) {
   const rel = path.relative(path.resolve(root), path.resolve(target));
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);

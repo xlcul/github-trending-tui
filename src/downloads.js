@@ -5,7 +5,7 @@
  * way) while the rest wait in a queue.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -75,6 +75,54 @@ function spawnErrorMessage(error, gitPath) {
   return `Could not start git: ${error?.message || String(error)}`;
 }
 
+/**
+ * Stop a git process and everything it spawned.
+ *
+ * On Windows `git.exe` starts helper processes (git-remote-https, index-pack,
+ * …) that keep files locked in the working tree after the parent is killed,
+ * so the whole process tree is ended with `taskkill /T /F`. On POSIX the
+ * manager starts git in its own process group (detached) and the group is
+ * signalled. If the pid is missing (tests, unusual spawns) or the tree kill
+ * fails, this falls back to `child.kill()`.
+ */
+export function killProcessTree(
+  child,
+  {
+    platform = process.platform,
+    spawnSyncImpl = spawnSync,
+    killImpl = (pid, signal) => process.kill(pid, signal),
+  } = {},
+) {
+  if (!child) return;
+  const pid = child.pid;
+  if (Number.isInteger(pid) && pid > 0) {
+    if (platform === 'win32') {
+      try {
+        const result = spawnSyncImpl('taskkill', ['/pid', String(pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+          timeout: 5000,
+        });
+        if (result && !result.error && result.status === 0) return;
+      } catch {
+        /* fall back to child.kill() */
+      }
+    } else {
+      try {
+        killImpl(-pid, 'SIGTERM');
+        return;
+      } catch {
+        /* fall back to child.kill() */
+      }
+    }
+  }
+  try {
+    child.kill?.();
+  } catch {
+    /* ignore */
+  }
+}
+
 function consumeLine(session, raw) {
   const line = String(raw ?? '').replace(ANSI_RE, '').replace(/\s+$/, '');
   if (!line.trim()) return false;
@@ -119,6 +167,9 @@ function consumeChunk(session, chunk) {
  * @param {string} [options.gitPath]
  * @param {() => void} [options.onChange]  any job changed (for redraws)
  * @param {(job: object) => void} [options.onFinish]  a job reached done/failed/cancelled
+ * @param {(child: object) => void} [options.killTree]  custom process-tree stopper (tests)
+ * @param {NodeJS.Platform} [options.platform]
+ * @param {Function} [options.spawnSyncImpl]
  */
 export function createDownloadManager({
   libraryDir,
@@ -128,8 +179,19 @@ export function createDownloadManager({
   onFinish = () => {},
   now = Date.now,
   fsImpl = fs,
+  platform = process.platform,
+  spawnSyncImpl,
+  killTree,
 } = {}) {
   if (!libraryDir) throw new Error('createDownloadManager requires a libraryDir');
+
+  const stopProcess =
+    killTree ??
+    ((child) =>
+      killProcessTree(child, {
+        platform,
+        ...(spawnSyncImpl ? { spawnSyncImpl } : {}),
+      }));
 
   const jobs = [];
   let active = null;
@@ -151,10 +213,24 @@ export function createDownloadManager({
   }
 
   function cleanupClone(job) {
-    try {
-      fsImpl.rmSync(job.dest, { recursive: true, force: true });
-    } catch {
-      /* ignore */
+    // Retry a few times: on Windows a just-killed git helper can hold a file
+    // handle for a moment, which makes the first removal fail with EBUSY/EPERM.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        fsImpl.rmSync(job.dest, {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+          retryDelay: 50,
+        });
+      } catch {
+        /* try again */
+      }
+      try {
+        if (!fsImpl.existsSync || !fsImpl.existsSync(job.dest)) return;
+      } catch {
+        return;
+      }
     }
   }
 
@@ -195,6 +271,9 @@ export function createDownloadManager({
         stdio: ['ignore', 'ignore', 'pipe'],
         windowsHide: true,
         shell: false,
+        // On POSIX a separate process group lets us kill git and its helpers
+        // together. Windows uses `taskkill /T` instead.
+        ...(platform !== 'win32' ? { detached: true } : {}),
       });
     } catch (err) {
       finalize(session, { error: err });
@@ -294,7 +373,7 @@ export function createDownloadManager({
     } else if (!fsImpl.existsSync(dest)) {
       return {
         ok: false,
-        error: `The folder for ${identity.fullName} is missing. Download it again from Trending.`,
+        error: `The folder for ${identity.fullName} is missing. Download it again from the catalogue (d or R).`,
       };
     }
 
@@ -359,7 +438,7 @@ export function createDownloadManager({
       active.cancelled = true;
       job.phase = 'Cancelling';
       try {
-        active.child?.kill?.();
+        stopProcess(active.child);
       } catch {
         /* ignore */
       }
@@ -380,12 +459,14 @@ export function createDownloadManager({
     disposed = true;
     if (active) {
       active.cancelled = true;
-      if (active.job.kind === 'download') cleanupClone(active.job);
       try {
-        active.child?.kill?.();
+        stopProcess(active.child);
       } catch {
         /* ignore */
       }
+      // Kill the whole tree first, then remove the partial clone. finalize()
+      // runs the cleanup again when the child's close event arrives.
+      if (active.job.kind === 'download') cleanupClone(active.job);
     }
     // Any queued jobs will never start.
     for (const job of jobs) {

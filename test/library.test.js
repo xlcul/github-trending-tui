@@ -25,6 +25,7 @@ import {
   touchCatalogueEntry,
   removeCatalogueEntry,
   removePackage,
+  parseRepoInput,
 } from '../src/library.js';
 
 function tempLibrary(t) {
@@ -218,6 +219,58 @@ test('removePackage rejects invalid identities', (t) => {
   assert.throws(() => removePackage(lib, { fullName: '../outside' }), /invalid package identity/i);
   assert.throws(() => removePackage(lib, { owner: '..', name: 'outside' }), /invalid package identity/i);
   assert.throws(() => removePackage(lib, { owner: 'a/b', name: 'c' }), /invalid package identity/i);
+});
+
+test('parseRepoInput accepts owner/repo and GitHub URLs', () => {
+  const expected = {
+    ok: true,
+    repo: {
+      owner: 'microsoft',
+      name: 'vscode',
+      fullName: 'microsoft/vscode',
+      url: 'https://github.com/microsoft/vscode',
+    },
+  };
+  for (const input of [
+    'microsoft/vscode',
+    '  microsoft/vscode  ',
+    'microsoft/vscode/',
+    'microsoft/vscode.git',
+    'github.com/microsoft/vscode',
+    'www.github.com/microsoft/vscode',
+    'https://github.com/microsoft/vscode',
+    'https://github.com/microsoft/vscode/',
+    'https://github.com/microsoft/vscode.git',
+    'http://www.github.com/microsoft/vscode/',
+    'https://github.com/microsoft/vscode?tab=readme',
+  ]) {
+    assert.deepEqual(parseRepoInput(input), expected, `${input} should parse`);
+  }
+  assert.deepEqual(parseRepoInput('acme/my.repo_1-x'), {
+    ok: true,
+    repo: {
+      owner: 'acme',
+      name: 'my.repo_1-x',
+      fullName: 'acme/my.repo_1-x',
+      url: 'https://github.com/acme/my.repo_1-x',
+    },
+  });
+});
+
+test('parseRepoInput rejects empty, unsafe, non-GitHub and extra-path input', () => {
+  assert.match(parseRepoInput('').error, /Enter owner\/repo/);
+  assert.match(parseRepoInput('   ').error, /Enter owner\/repo/);
+  assert.match(parseRepoInput('just-a-name').error, /Use owner\/repo/);
+  assert.match(parseRepoInput('a/b/c').error, /Use owner\/repo/);
+  assert.match(parseRepoInput('https://gitlab.com/acme/widget').error, /Use owner\/repo/);
+  assert.match(parseRepoInput('https://github.com/acme/widget/issues').error, /repository URL/);
+  assert.match(parseRepoInput('https://github.com/acme').error, /repository URL/);
+  assert.match(parseRepoInput('../widget').error, /may only contain/);
+  assert.match(parseRepoInput('acme/..').error, /may only contain/);
+  assert.match(parseRepoInput('ac me/widget').error, /may only contain/);
+  assert.match(parseRepoInput('acme/wid get').error, /may only contain/);
+  assert.match(parseRepoInput('https://github.com/acme/wid%20get').error, /may only contain/);
+  assert.match(parseRepoInput(`https://github.com/acme/${'x'.repeat(300)}`).error, /too long/);
 });
 
 test('readManifest tolerates a missing, corrupt or hostile manifest', (t) => {

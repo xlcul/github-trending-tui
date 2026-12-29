@@ -7,6 +7,7 @@ import path from 'node:path';
 
 import {
   createDownloadManager,
+  killProcessTree,
   summarizeGitError,
   isJobActive,
   isJobRunning,
@@ -61,6 +62,9 @@ function makeManager(t, overrides = {}) {
     onChange: () => changes.push(manager.list()),
     now: overrides.now,
     fsImpl: overrides.fsImpl,
+    platform: overrides.platform,
+    spawnSyncImpl: overrides.spawnSyncImpl,
+    killTree: overrides.killTree,
   });
   return { manager, libraryDir, spawn, finished, changes };
 }
@@ -84,6 +88,152 @@ test('summarizeGitError prefers fatal lines and skips progress noise', () => {
   assert.equal(isJobActive('done'), false);
   assert.equal(isJobRunning('cloning'), true);
   assert.equal(isJobRunning('queued'), false);
+});
+
+test('killProcessTree ends the whole tree with taskkill on Windows', () => {
+  const calls = [];
+  let killed = false;
+  const child = {
+    pid: 4242,
+    kill() {
+      killed = true;
+    },
+  };
+  killProcessTree(child, {
+    platform: 'win32',
+    spawnSyncImpl: (command, args, options) => {
+      calls.push({ command, args, options });
+      return { status: 0 };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, 'taskkill');
+  assert.deepEqual(calls[0].args, ['/pid', '4242', '/T', '/F']);
+  assert.equal(calls[0].options.windowsHide, true);
+  assert.equal(calls[0].options.stdio, 'ignore');
+  assert.equal(killed, false, 'a successful tree kill does not need child.kill');
+
+  // Non-zero exit, spawn errors and missing pids fall back to child.kill.
+  let fallbacks = 0;
+  const fallbackChild = () => ({
+    pid: 99,
+    kill() {
+      fallbacks += 1;
+    },
+  });
+  killProcessTree(fallbackChild(), { platform: 'win32', spawnSyncImpl: () => ({ status: 1 }) });
+  killProcessTree(fallbackChild(), {
+    platform: 'win32',
+    spawnSyncImpl: () => ({ error: new Error('taskkill missing'), status: null }),
+  });
+  killProcessTree(fallbackChild(), {
+    platform: 'win32',
+    spawnSyncImpl: () => {
+      throw new Error('cannot spawn');
+    },
+  });
+  killProcessTree({ kill: fallbackChild().kill }, { platform: 'win32' });
+  killProcessTree(null, { platform: 'win32' });
+  assert.equal(fallbacks, 4);
+});
+
+test('killProcessTree signals the process group on POSIX', () => {
+  const signals = [];
+  let killed = false;
+  const child = {
+    pid: 321,
+    kill() {
+      killed = true;
+    },
+  };
+  killProcessTree(child, {
+    platform: 'linux',
+    killImpl: (pid, signal) => signals.push([pid, signal]),
+  });
+  assert.deepEqual(signals, [[-321, 'SIGTERM']]);
+  assert.equal(killed, false);
+
+  // If the group signal fails, fall back to the child.
+  killProcessTree(child, {
+    platform: 'darwin',
+    killImpl: () => {
+      throw new Error('ESRCH');
+    },
+  });
+  assert.equal(killed, true);
+});
+
+test('cancelling on Windows kills the git process tree with taskkill', async (t) => {
+  const taskkills = [];
+  const { manager, spawn } = makeManager(t, {
+    platform: 'win32',
+    spawnSyncImpl: (command, args) => {
+      taskkills.push({ command, args });
+      return { status: 0 };
+    },
+  });
+  const job = manager.enqueue({ repo: REPO }).job;
+  const child = spawn.calls[0].child;
+  child.pid = 5150;
+  assert.equal('detached' in spawn.calls[0].options, false, 'Windows does not use POSIX groups');
+
+  const result = manager.cancel(job.id);
+  assert.equal(result.ok, true);
+  assert.equal(result.cancelling, true);
+  assert.deepEqual(taskkills, [{ command: 'taskkill', args: ['/pid', '5150', '/T', '/F'] }]);
+  assert.equal(child.killed, false, 'the fallback kill is not used when taskkill succeeds');
+});
+
+test('POSIX downloads start git in their own process group and cancel the group', async (t) => {
+  const killed = [];
+  const { manager, spawn } = makeManager(t, {
+    platform: 'linux',
+    killTree: (child) => {
+      killed.push(child.pid);
+      child.kill();
+    },
+  });
+  const job = manager.enqueue({ repo: REPO }).job;
+  assert.equal(spawn.calls[0].options.detached, true);
+  spawn.calls[0].child.pid = 9001;
+  manager.cancel(job.id);
+  assert.deepEqual(killed, [9001]);
+  assert.equal(spawn.calls[0].child.killed, true);
+});
+
+test('partial clone cleanup retries when the folder is briefly locked', async (t) => {
+  const lib = tempLibrary(t);
+  const dest = repoDir(lib, 'acme', 'widget');
+  let present = false;
+  let removals = 0;
+  const fsImpl = {
+    mkdirSync: fs.mkdirSync,
+    rmSync: () => {
+      removals += 1;
+      if (removals === 1) {
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      }
+      present = false;
+    },
+    existsSync: (target) =>
+      path.resolve(String(target)) === path.resolve(dest) ? present : fs.existsSync(target),
+  };
+  const spawn = makeGitSpawn();
+  const finished = [];
+  const manager = createDownloadManager({
+    libraryDir: lib,
+    spawnImpl: spawn.spawnImpl,
+    fsImpl,
+    onFinish: (job) => finished.push(job),
+  });
+  manager.enqueue({ repo: REPO });
+  present = true;
+  spawn.calls[0].child.emit('close', 1, null);
+  await tick();
+
+  assert.equal(finished.at(-1).status, 'failed');
+  assert.equal(removals, 2, 'cleanup retried after the first removal failed');
+  assert.equal(present, false);
 });
 
 test('enqueue clones with git, reports progress and finishes done', async (t) => {
@@ -215,6 +365,7 @@ test('enqueue refuses existing or missing folders', (t) => {
   const noFolder = manager.enqueue({ repo: missing, kind: 'update' });
   assert.equal(noFolder.ok, false);
   assert.match(noFolder.error, /missing/);
+  assert.match(noFolder.error, /catalogue \(d or R\)/);
 
   assert.equal(manager.enqueue({ repo: { fullName: '../bad' } }).ok, false);
   assert.equal(manager.enqueue({ repo: REPO, kind: 'explode' }).ok, false);

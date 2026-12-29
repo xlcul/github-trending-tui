@@ -10,6 +10,7 @@ import {
   paintText,
   formatCount,
   formatClock,
+  maxHelpScroll,
   renderApp,
 } from '../src/ui.js';
 import {
@@ -17,6 +18,13 @@ import {
   fetchStarted,
   fetchSucceeded,
   fetchFailed,
+  appendMoreStarted,
+  appendMoreSucceeded,
+  appendMoreFailed,
+  topicSearchRequested,
+  topicFetchStarted,
+  topicFetchSucceeded,
+  topicFetchFailed,
   setStatus,
   setCatalogue,
   setJobs,
@@ -501,11 +509,12 @@ test('header switches from one row to two around the 81-column threshold', () =>
   assert.match(at80[1], /\s+Daily\s+Weekly\s+Monthly\s*$/);
   assert.equal(linesOf(renderApp({ state, width: 80, height: 20, color: false })).length, 20);
 
-  // Non-trending views keep the two-row header at narrow widths (row 2 blank)
-  // so the body does not jump when switching tabs.
+  // Non-trending views keep the two-row header at narrow widths; row 2 holds
+  // the catalogue filter/sort chip instead of the period pills.
   const cat = linesOf(renderApp({ state: viewState('catalogue'), width: 80, height: 20, color: false }));
   assert.match(cat[0], /GitHub Trending.*Trending.*Catalogue.*Downloads/);
-  assert.equal(cat[1], '');
+  assert.match(cat[1], /^\s+sort Recent$/);
+  assert.equal(visibleWidth(cat[1]), 80);
   assert.match(cat[2], /^─+$/);
 });
 
@@ -750,6 +759,499 @@ test('catalogue, downloads and prompt frames never exceed terminal bounds', () =
           assert.ok(
             visibleWidth(line) <= width,
             `line overflows ${width} cols (${state.view}): ${visibleWidth(line)} > ${width} in ${JSON.stringify(line)}`,
+          );
+        }
+      }
+    }
+  }
+});
+
+/* -------------------------------------------------------------------------- */
+/* Help overlay, catalogue filter/sort, text prompts, topic search and lazy   */
+/* loading in the renderer                                                     */
+/* -------------------------------------------------------------------------- */
+
+function catFixture() {
+  return [
+    {
+      id: 'acme/zeta', owner: 'acme', name: 'zeta', fullName: 'acme/zeta',
+      url: 'https://github.com/acme/zeta', description: 'Machine learning toolkit',
+      language: 'Python', stars: 50, tags: ['ai', 'ml'],
+      downloadedAt: 300, updatedAt: null, path: 'acme\\zeta', available: true,
+    },
+    {
+      id: 'beta/alpha', owner: 'beta', name: 'alpha', fullName: 'beta/alpha',
+      url: 'https://github.com/beta/alpha', description: 'Command line helper',
+      language: 'TypeScript', stars: 500, tags: ['cli', 'web'],
+      downloadedAt: 200, updatedAt: 500, path: 'beta\\alpha', available: false,
+    },
+    {
+      id: 'acme/beta', owner: 'acme', name: 'beta', fullName: 'acme/beta',
+      url: 'https://github.com/acme/beta', description: 'Tiny HTTP server',
+      language: 'Go', stars: 500, tags: ['cli', 'server'],
+      downloadedAt: 100, updatedAt: 500, path: 'acme\\beta', available: true,
+    },
+  ];
+}
+
+function topicUiItems(count) {
+  return makeItems(count).map((item) => ({
+    ...item,
+    forks: null,
+    periodStars: null,
+    periodWord: 'stars',
+    topic: 'ai',
+  }));
+}
+
+function topicUiState(count = 20) {
+  let state = viewState('trending', { jobs: [] });
+  state = topicSearchRequested(state, { slug: 'ai', query: 'AI' });
+  state = topicFetchStarted(state, { slug: 'ai', query: 'AI' });
+  state = topicFetchSucceeded(state, {
+    slug: 'ai',
+    items: topicUiItems(count),
+    fetchedAt: new Date(2026, 0, 1, 12, 34).getTime(),
+  });
+  return state;
+}
+
+test('help overlay lists every key for the current view and the global keys', () => {
+  const expectations = {
+    trending: [
+      'Keys — Trending',
+      'Move between repositories',
+      'Daily, weekly or monthly trending',
+      'Open the repository in Little Zen',
+      'Download the selected repository (asks first)',
+      'Search repositories by GitHub topic tag',
+      'Leave a topic search and return to Trending',
+    ],
+    catalogue: [
+      'Keys — Catalogue',
+      'Open the package folder in Explorer',
+      'Update the package (git pull --ff-only)',
+      'Remove the package and its folder (asks first)',
+      'Re-download a package whose folder is missing',
+      'Add a repository by owner/repo or GitHub URL',
+      'Filter by name, owner, language, #tag or description',
+      'Cycle sort: Recent, Updated, Name, Stars, Language',
+      'Reload the catalogue from disk',
+    ],
+    downloads: [
+      'Keys — Downloads',
+      'Cancel the selected queued or running job',
+      'Open the folder of a finished download',
+    ],
+  };
+  const shared = [
+    'Every tab',
+    'Cycle Trending, Catalogue and Downloads',
+    'Open the Downloads queue from any tab',
+    'Open or close this help',
+    'Quit (Ctrl+C also works inside dialogs)',
+    'Dialogs and text prompts',
+    'Choose Yes or No in a confirmation',
+    'Activate the highlighted choice, save input or run a search',
+    'Answer a confirmation directly',
+    'Delete the last character in a text prompt',
+    'Clear a text prompt',
+    'Cancel a dialog without changing anything',
+  ];
+
+  for (const [view, expected] of Object.entries(expectations)) {
+    const state = { ...viewState(view), helpOpen: true, helpScroll: 0 };
+    const frame = renderApp({ state, width: 100, height: 70, color: false });
+    const lines = linesOf(frame);
+    const plain = lines.join('\n');
+    assert.equal(lines.length, 70);
+    for (const text of [...expected, ...shared]) {
+      assert.ok(plain.includes(text), `${view} help should mention ${JSON.stringify(text)}`);
+    }
+    // The title and last entry are visible when the terminal is tall enough.
+    assert.ok(plain.includes(expected[0]));
+    assert.ok(plain.includes('Cancel a dialog without changing anything'));
+    // View-specific sections are not mixed in from other views.
+    if (view !== 'catalogue') assert.ok(!plain.includes('Keys — Catalogue'));
+    if (view !== 'trending') assert.ok(!plain.includes('Search repositories by GitHub topic tag'));
+    if (view !== 'downloads') assert.ok(!plain.includes('Cancel the selected queued or running job'));
+
+    const footer = lines.at(-1);
+    assert.ok(footer.includes('?/Esc close'));
+    assert.ok(footer.includes('↑↓ scroll'));
+    assert.ok(footer.includes('PgUp/PgDn page'));
+    assert.ok(footer.includes('g/G top/end'));
+    assert.match(footer, /lines 1–\d+ of \d+/);
+    for (const line of lines) assert.ok(visibleWidth(line) <= 100);
+  }
+});
+
+test('help overlay fits the smallest terminal', () => {
+  for (const view of ['trending', 'catalogue', 'downloads']) {
+    const state = { ...viewState(view), helpOpen: true, helpScroll: 0 };
+    const frame = renderApp({ state, width: MIN_WIDTH, height: MIN_HEIGHT, color: false });
+    const lines = linesOf(frame);
+    assert.equal(lines.length, MIN_HEIGHT);
+    assert.ok(lines.join('\n').includes(`Keys — ${view[0].toUpperCase()}${view.slice(1)}`));
+    const footer = lines.at(-1);
+    assert.ok(footer.includes('?/Esc close'));
+    assert.match(footer, /lines 1–\d+ of \d+/);
+    for (const line of lines) assert.ok(visibleWidth(line) <= MIN_WIDTH);
+    // The help scroll clamp accounts for the two-row narrow header.
+    assert.ok(maxHelpScroll({ view, width: MIN_WIDTH, rows: MIN_HEIGHT }) > 0);
+  }
+});
+
+test('help overlay scrolls to the last page and maxHelpScroll reports the clamp', () => {
+  const base = { ...viewState('catalogue'), helpOpen: true, helpScroll: 0 };
+  const max = maxHelpScroll({ view: 'catalogue', width: 80, rows: 20 });
+  assert.ok(max > 0);
+  assert.equal(maxHelpScroll({ view: 'catalogue', width: 100, rows: 70 }), 0, 'tall terminal shows everything');
+  assert.ok(
+    maxHelpScroll({ view: 'catalogue', width: MIN_WIDTH, rows: 12 }) >
+      maxHelpScroll({ view: 'catalogue', width: 100, rows: 20 }),
+    'narrower/smaller terminals need more scroll room',
+  );
+  assert.equal(maxHelpScroll({ view: 'trending', width: 100, rows: 40 }), 0);
+  assert.ok(maxHelpScroll({ view: 'trending', width: 80, rows: 20 }) > 0);
+
+  // Offset 0 shows the title and first entries.
+  const first = linesOf(renderApp({ state: base, width: 80, height: 20, color: false }));
+  assert.ok(first.join('\n').includes('Keys — Catalogue'));
+  assert.ok(first.join('\n').includes('Add a repository by owner/repo or GitHub URL'));
+  assert.match(first.at(-1), new RegExp(`lines 1–\\d+ of ${max + 13}`));
+
+  // 100000 (what G/End produce) renders clamped to the last page.
+  const last = linesOf(renderApp({ state: { ...base, helpScroll: 100000 }, width: 80, height: 20, color: false }));
+  const lastPlain = last.join('\n');
+  const total = max + 13;
+  assert.ok(lastPlain.includes('Cancel a dialog without changing anything'));
+  assert.ok(lastPlain.includes('Clear a text prompt'));
+  assert.ok(!lastPlain.includes('Add a repository by owner/repo or GitHub URL'), 'early entries scrolled out of view');
+  assert.ok(lastPlain.includes('Keys — Catalogue'), 'the overlay title stays pinned');
+  assert.ok(last.at(-1).includes(`lines ${max + 1}–${total} of ${total}`));
+  for (const line of last) assert.ok(visibleWidth(line) <= 80);
+});
+
+test('catalogue header shows the filter/sort chip and the footer reports hidden entries', () => {
+  let state = viewState('catalogue', { entries: catFixture(), selected: 0, jobs: [] });
+  state = { ...state, catalogueQuery: '#cli', catalogueSort: 'stars' };
+
+  const lines = linesOf(renderApp({ state, width: 100, height: 24, color: false }));
+  const plain = lines.join('\n');
+  assert.ok(lines[0].includes('filter "#cli" · sort Stars'));
+  assert.ok(lines[0].includes('Catalogue'));
+  assert.ok(!lines[0].includes('Daily'), 'period pills never appear outside Trending');
+  assert.ok(plain.includes('beta/alpha'));
+  assert.ok(plain.includes('acme/beta'));
+  assert.ok(!plain.includes('acme/zeta'), 'filtered-out entries are hidden');
+  assert.ok(plain.includes('missing'), 'only the visible missing package is flagged');
+
+  const footer = lines.at(-1);
+  assert.ok(footer.includes('Esc clear filter'));
+  assert.ok(footer.includes('↑↓ move'));
+  assert.ok(footer.includes('1–2 of 2 · 1 hidden · 1 missing'));
+  for (const line of lines) assert.ok(visibleWidth(line) <= 100);
+
+  // Without a filter the chip only shows the sort mode.
+  const unfiltered = linesOf(renderApp({
+    state: { ...state, catalogueQuery: '', catalogueSort: 'name' },
+    width: 100,
+    height: 24,
+    color: false,
+  }));
+  assert.ok(unfiltered[0].includes('sort Name'));
+  assert.ok(!unfiltered[0].includes('filter "'));
+  assert.ok(!unfiltered.at(-1).includes('Esc clear filter'));
+  assert.ok(unfiltered.at(-1).includes('1–3 of 3 · 1 missing'));
+  // Name order: acme/beta, acme/zeta, beta/alpha.
+  assert.ok(unfiltered.join('\n').indexOf('acme/beta') < unfiltered.join('\n').indexOf('acme/zeta'));
+
+  // Every sort mode has its label in the chip.
+  for (const [sort, label] of [
+    ['downloaded', 'Recent'],
+    ['updated', 'Updated'],
+    ['name', 'Name'],
+    ['stars', 'Stars'],
+    ['language', 'Language'],
+  ]) {
+    const header = linesOf(renderApp({
+      state: { ...state, catalogueQuery: '', catalogueSort: sort },
+      width: 100,
+      height: 24,
+      color: false,
+    }))[0];
+    assert.ok(header.includes(`sort ${label}`), `sort ${sort} shows ${label}`);
+  }
+
+  // At narrow widths the chip moves to the right of the second header row.
+  const narrow = linesOf(renderApp({ state, width: 80, height: 20, color: false }));
+  assert.match(narrow[1], /\s+filter "#cli" · sort Stars$/);
+  assert.equal(visibleWidth(narrow[1]), 80);
+});
+
+test('catalogue shows a no-matches panel when the filter hides everything', () => {
+  const state = {
+    ...viewState('catalogue', { entries: catFixture(), selected: 0, jobs: [] }),
+    catalogueQuery: 'zzz',
+  };
+  const frame = renderApp({ state, width: 100, height: 30, color: false });
+  const lines = linesOf(frame);
+  const plain = lines.join('\n');
+  assert.ok(plain.includes('No packages match "zzz".'));
+  assert.ok(plain.includes('Try another search, or press Esc to clear the filter.'));
+  assert.ok(plain.includes('Use #tag to match a tag, or / to edit the filter.'));
+  assert.ok(plain.includes('Press a to add a repository, s to change the sort.'));
+  assert.ok(lines[0].includes('filter "zzz" · sort Recent'));
+  const footer = lines.at(-1);
+  assert.ok(footer.includes('Esc clear filter'));
+  assert.ok(footer.includes('0–0 of 0 · 3 hidden'));
+  for (const line of lines) assert.ok(visibleWidth(line) <= 100);
+});
+
+test('filter, add and topic prompts share the text prompt layout', () => {
+  const catalogue = viewState('catalogue', { entries: catFixture() });
+
+  // Filter prompt with a live match count.
+  let lines = linesOf(renderApp({
+    state: setPrompt(catalogue, { type: 'filter', value: '#cli', original: '' }),
+    width: 100,
+    height: 24,
+    color: false,
+  }));
+  let plain = lines.join('\n');
+  assert.ok(plain.includes('Filter catalogue'));
+  assert.ok(plain.includes('Match name, owner, language, #tag or description. Enter keeps it, Esc reverts.'));
+  assert.ok(plain.includes('> #cli▌'));
+  assert.ok(plain.includes('2 of 3 packages match.'));
+  assert.ok(lines.at(-1).includes('Enter apply'));
+  assert.ok(lines.at(-1).includes('Esc revert'));
+  assert.ok(lines.at(-1).includes('Ctrl+U clear'));
+
+  lines = linesOf(renderApp({
+    state: setPrompt(catalogue, { type: 'filter', value: '', original: '' }),
+    width: 100,
+    height: 24,
+    color: false,
+  }));
+  assert.ok(lines.join('\n').includes('3 packages in the catalogue.'));
+  const single = viewState('catalogue', { entries: catFixture().slice(0, 1) });
+  assert.ok(
+    linesOf(renderApp({
+      state: setPrompt(single, { type: 'filter', value: '', original: '' }),
+      width: 100,
+      height: 24,
+      color: false,
+    })).join('\n').includes('1 package in the catalogue.'),
+  );
+
+  // Add prompt with a validation error painted red.
+  const addState = setPrompt(catalogue, {
+    type: 'add',
+    value: 'not a repo',
+    error: 'Use owner/repo (for example microsoft/vscode).',
+  });
+  lines = linesOf(renderApp({ state: addState, width: 100, height: 24, color: false }));
+  plain = lines.join('\n');
+  assert.ok(plain.includes('Add a repository'));
+  assert.ok(plain.includes('Enter owner/repo or a GitHub URL (e.g. microsoft/vscode).'));
+  assert.ok(plain.includes('> not a repo▌'));
+  assert.ok(plain.includes('Use owner/repo (for example microsoft/vscode).'));
+  assert.ok(lines.at(-1).includes('Enter add'));
+  assert.ok(lines.at(-1).includes('Esc cancel'));
+  const colored = renderApp({ state: addState, width: 100, height: 24, color: true });
+  assert.ok(colored.includes('\x1b[1;38;2;248;81;73mUse owner/repo'), 'error message is bold red');
+
+  // Topic prompt previews the normalised slug, or shows the error.
+  const topicPrompt = setPrompt(viewState('trending'), { type: 'topic', value: '#AI Agents', error: null });
+  lines = linesOf(renderApp({ state: topicPrompt, width: 100, height: 24, color: false }));
+  plain = lines.join('\n');
+  assert.ok(plain.includes('Search GitHub by tag'));
+  assert.ok(plain.includes('Type a topic tag, e.g. ai, cli or react. Enter browses github.com/topics.'));
+  assert.ok(plain.includes('> #AI Agents▌'));
+  assert.ok(plain.includes('Topic: #ai-agents'));
+  assert.ok(lines.at(-1).includes('Enter search'));
+
+  const topicError = setPrompt(viewState('trending'), {
+    type: 'topic',
+    value: '!!!',
+    error: 'Type a topic tag, e.g. ai or react.',
+  });
+  plain = linesOf(renderApp({ state: topicError, width: 100, height: 24, color: false })).join('\n');
+  assert.ok(plain.includes('Type a topic tag, e.g. ai or react.'));
+  assert.ok(!plain.includes('Topic: #'), 'no slug preview for an invalid tag');
+
+  const topicEmpty = setPrompt(viewState('trending'), { type: 'topic', value: '', error: null });
+  plain = linesOf(renderApp({ state: topicEmpty, width: 100, height: 24, color: false })).join('\n');
+  assert.ok(!plain.includes('Topic: #'));
+
+  // All three prompts fit the smallest terminal.
+  for (const state of [addState, topicPrompt, topicError, topicEmpty,
+    setPrompt(catalogue, { type: 'filter', value: '#cli', original: '' })]) {
+    const small = linesOf(renderApp({ state, width: MIN_WIDTH, height: MIN_HEIGHT, color: false }));
+    assert.equal(small.length, MIN_HEIGHT);
+    assert.ok(small.some((line) => line.includes('> ')));
+    for (const line of small) assert.ok(visibleWidth(line) <= MIN_WIDTH);
+  }
+});
+
+test('topic search results render like trending items with a topic chip and Esc hint', () => {
+  const state = topicUiState(20);
+  const lines = linesOf(renderApp({ state, width: 100, height: 50, color: false }));
+  const plain = lines.join('\n');
+  assert.ok(lines[0].includes('topic #ai'));
+  assert.ok(!lines[0].includes('Daily'), 'the topic chip replaces the period pills');
+  assert.ok(lines[0].includes('Trending'));
+  assert.ok(plain.includes('owner/repo-1'));
+  assert.ok(plain.includes('owner/repo-10'));
+  assert.ok(!plain.includes('owner/repo-11'), 'page 1 only shows the first 10 items');
+  assert.ok(plain.includes('★ 1,234'));
+  assert.ok(plain.includes('● TypeScript'));
+  assert.ok(!plain.includes('forks'), 'topic items have no fork count');
+  const footer = lines.at(-1);
+  assert.ok(footer.includes('Esc trending'));
+  assert.ok(footer.includes('1–10 of 20 · p.1/2+'), 'a trailing + signals more pages can load');
+  for (const line of lines) assert.ok(visibleWidth(line) <= 100);
+
+  // Second page and exhausted topics drop the +.
+  const second = linesOf(renderApp({ state: { ...state, selected: 10 }, width: 100, height: 50, color: false }));
+  assert.ok(second.at(-1).includes('11–20 of 20 · p.2/2+'));
+  assert.ok(second.join('\n').includes('owner/repo-20'));
+  assert.ok(!second.join('\n').includes('owner/repo-10 '));
+  const done = { ...state, topic: { ...state.topic, exhausted: true } };
+  const doneFooter = linesOf(renderApp({ state: { ...done, selected: 10 }, width: 100, height: 50, color: false })).at(-1);
+  assert.ok(doneFooter.includes('11–20 of 20 · p.2/2'));
+  assert.ok(!doneFooter.includes('p.2/2+'));
+
+  // Narrow terminals right-align the chip on the second header row.
+  const narrow = linesOf(renderApp({ state, width: MIN_WIDTH, height: 16, color: false }));
+  assert.match(narrow[1], /\s+topic #ai$/);
+  assert.equal(visibleWidth(narrow[1]), MIN_WIDTH);
+  assert.ok(narrow.at(-1).includes('Esc trending'));
+  for (const line of narrow) assert.ok(visibleWidth(line) <= MIN_WIDTH);
+});
+
+test('topic loading, empty, error and loading-more states explain what is happening', () => {
+  const idle = viewState('trending', { jobs: [] });
+  const started = topicFetchStarted(
+    topicSearchRequested(idle, { slug: 'ai', query: 'AI' }),
+    { slug: 'ai', query: 'AI' },
+  );
+
+  // Loading first page.
+  let frame = renderApp({ state: started, width: 100, height: 30, spinnerFrame: 4, color: false });
+  let plain = frame;
+  assert.ok(plain.includes('Fetching GitHub topic #ai…'));
+  assert.ok(linesOf(frame)[0].includes('topic #ai'));
+  let footer = linesOf(frame).at(-1);
+  assert.ok(footer.includes('Loading #ai…'));
+  assert.ok(!footer.includes('Esc trending'), 'the spinner replaces the hints while loading');
+
+  // Error.
+  const failed = topicFetchFailed(started, { slug: 'ai', error: 'GitHub responded with HTTP 503.' });
+  frame = renderApp({ state: failed, width: 100, height: 30, color: false });
+  plain = frame;
+  assert.ok(plain.includes("▲ Couldn't load #ai"));
+  assert.ok(plain.includes('GitHub responded with HTTP 503.'));
+  assert.ok(plain.includes('Press r to retry, or Esc to go back to Trending.'));
+
+  // Empty result.
+  const empty = topicFetchSucceeded(started, { slug: 'ai', items: [], fetchedAt: 1234 });
+  frame = renderApp({ state: empty, width: 100, height: 30, color: false });
+  plain = frame;
+  assert.ok(plain.includes('No repositories for #ai.'));
+  assert.ok(plain.includes('Try another tag with s, or press Esc to go back to Trending.'));
+
+  // Loading more pages keeps the current list and shows a spinner in the footer.
+  const loaded = topicUiState(20);
+  const loadingMore = {
+    ...loaded,
+    selected: 23,
+    topic: { ...loaded.topic, loadingMore: true },
+  };
+  frame = renderApp({ state: loadingMore, width: 100, height: 45, spinnerFrame: 2, color: false });
+  footer = linesOf(frame).at(-1);
+  assert.ok(frame.includes('owner/repo-20'));
+  assert.ok(footer.includes('⠹ Loading more #ai…'));
+  assert.ok(footer.includes('11–20 of 20 · p.2/2+'));
+
+  // A failed lazy batch falls back to a retry hint in the footer.
+  const moreFailed = { ...loaded, topic: { ...loaded.topic, moreError: 'timeout' } };
+  footer = linesOf(renderApp({ state: moreFailed, width: 100, height: 30, color: false })).at(-1);
+  assert.ok(footer.includes('▲ timeout  (l to retry)'));
+  assert.ok(!footer.includes('Loading more'));
+});
+
+test('trending footer marks loadable pages with + and shows lazy loading states', () => {
+  let state = viewState('trending', { count: 11, jobs: [] });
+  let footer = linesOf(renderApp({ state, width: 100, height: 45, color: false })).at(-1);
+  assert.ok(footer.includes('1–10 of 11 · p.1/2+'), 'more pages can be loaded on demand');
+
+  // Exhausted lists drop the trailing +.
+  const exhausted = {
+    ...state,
+    cache: { ...state.cache, daily: { ...state.cache.daily, exhausted: true } },
+  };
+  footer = linesOf(renderApp({ state: exhausted, width: 100, height: 45, color: false })).at(-1);
+  assert.ok(footer.includes('1–10 of 11 · p.1/2'));
+  assert.ok(!footer.includes('p.1/2+'));
+
+  // While a lazy batch is in flight the footer shows a spinner and keeps page info.
+  const loadingMore = appendMoreStarted(state, 'daily');
+  footer = linesOf(renderApp({ state: loadingMore, width: 100, height: 45, spinnerFrame: 0, color: false })).at(-1);
+  assert.ok(footer.includes('⠋ Loading more daily trending…'));
+  assert.ok(footer.includes('1–10 of 11 · p.1/2+'));
+
+  // A failed lazy batch surfaces the error with a retry hint.
+  const failedMore = appendMoreFailed(state, 'daily', 'GitHub responded with HTTP 503.');
+  footer = linesOf(renderApp({ state: failedMore, width: 100, height: 45, color: false })).at(-1);
+  assert.ok(footer.includes('▲ GitHub responded with HTTP 503.  (l to retry)'));
+  assert.ok(!footer.includes('Loading more'));
+
+  // Appending updates the total and page count and clears the error.
+  const appended = appendMoreSucceeded(failedMore, 'daily', {
+    items: makeItems(5).map((item, index) => ({ ...item, fullName: `owner/extra-${index + 1}` })),
+    languages: ['python'],
+  });
+  footer = linesOf(renderApp({ state: appended, width: 100, height: 45, color: false })).at(-1);
+  assert.ok(footer.includes('1–10 of 16 · p.1/2+'));
+  assert.ok(!footer.includes('(l to retry)'));
+});
+
+test('help, filter, topic and lazy-loading frames never exceed terminal bounds', () => {
+  const loadingMore = appendMoreStarted(viewState('trending', { count: 11 }), 'daily');
+  const topic = topicUiState(20);
+  const states = [
+    { ...viewState('trending'), helpOpen: true },
+    { ...viewState('catalogue', { entries: catFixture() }), helpOpen: true, helpScroll: 100000 },
+    { ...viewState('downloads'), helpOpen: true, helpScroll: 4 },
+    { ...viewState('catalogue', { entries: catFixture() }), catalogueQuery: '#cli', catalogueSort: 'stars' },
+    { ...viewState('catalogue', { entries: catFixture() }), catalogueQuery: 'zzz' },
+    setPrompt(viewState('catalogue', { entries: catFixture() }), { type: 'filter', value: '#cli', original: '' }),
+    setPrompt(viewState('catalogue', { entries: catFixture() }), { type: 'add', value: 'bad', error: 'Use owner/repo (for example microsoft/vscode).' }),
+    setPrompt(viewState('trending'), { type: 'topic', value: '#AI Agents', error: null }),
+    setPrompt(viewState('trending'), { type: 'topic', value: '', error: 'Type a topic tag, e.g. ai or react.' }),
+    loadingMore,
+    { ...loadingMore, cache: { ...loadingMore.cache, daily: { ...loadingMore.cache.daily, moreError: 'timeout' } } },
+    topic,
+    { ...topic, selected: 10, topic: { ...topic.topic, loadingMore: true } },
+    { ...topic, topic: { ...topic.topic, error: 'boom', items: [] } },
+    topicFetchStarted(topicSearchRequested(viewState('trending'), { slug: 'ai' }), { slug: 'ai' }),
+    topicFetchFailed(topicSearchRequested(viewState('trending'), { slug: 'ai' }), { slug: 'ai', error: 'boom' }),
+    topicFetchSucceeded(topicFetchStarted(topicSearchRequested(viewState('trending'), { slug: 'ai' }), { slug: 'ai' }), { slug: 'ai', items: [], fetchedAt: 1 }),
+  ];
+  const widths = [56, 60, 72, 80, 81, 100, 140];
+  const heights = [12, 16, 24, 30, 50];
+  for (const state of states) {
+    for (const width of widths) {
+      for (const height of heights) {
+        const frame = renderApp({ state, width, height, color: false, spinnerFrame: 5 });
+        const lines = linesOf(frame);
+        assert.equal(lines.length, height, `height mismatch at ${width}x${height}`);
+        for (const line of lines) {
+          assert.ok(
+            visibleWidth(line) <= width,
+            `line overflows ${width} cols at ${width}x${height}: ${visibleWidth(line)} > ${width} in ${JSON.stringify(line)}`,
           );
         }
       }

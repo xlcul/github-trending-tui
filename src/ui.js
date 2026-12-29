@@ -7,8 +7,14 @@
 
 import path from 'node:path';
 
-import { PERIODS, PERIOD_META } from './trending.js';
-import { PAGE_SIZE, VIEWS, confirmationChoice } from './state.js';
+import { PERIODS, PERIOD_META, normalizeTopicSlug } from './trending.js';
+import {
+  PAGE_SIZE,
+  VIEWS,
+  confirmationChoice,
+  visibleCatalogue,
+  catalogueSortLabel,
+} from './state.js';
 import { isJobRunning } from './downloads.js';
 
 export const MIN_WIDTH = 56;
@@ -291,11 +297,41 @@ function renderPeriodTabs(state, paint) {
   }).join(' ');
 }
 
+function renderCatalogueChip(state, maxWidth, paint) {
+  if (maxWidth <= 0) return { plain: '', styled: '' };
+  const query = String(state.catalogueQuery ?? '').replace(/\s+/g, ' ').trim();
+  const filterPlain = query ? `filter "${query}"` : '';
+  const sortPlain = `sort ${catalogueSortLabel(state.catalogueSort)}`;
+  const plain = filterPlain ? `${filterPlain} · ${sortPlain}` : sortPlain;
+  const shown = truncate(plain, maxWidth);
+  if (!shown) return { plain: '', styled: '' };
+  if (shown !== plain) {
+    return { plain: shown, styled: paint(shown, { fg: COLORS.blue }) };
+  }
+  const styled = filterPlain
+    ? paint(filterPlain, { fg: COLORS.blue, bold: true }) +
+      paint(' · ', { dim: true }) +
+      paint(sortPlain, { fg: COLORS.yellow })
+    : paint(sortPlain, { fg: COLORS.yellow });
+  return { plain: shown, styled };
+}
+
+function renderTopicChip(topic, maxWidth, paint) {
+  if (maxWidth <= 0) return { plain: '', styled: '' };
+  const plain = `topic #${topic.slug ?? ''}`;
+  const shown = truncate(plain, maxWidth);
+  return {
+    plain: shown,
+    styled: shown ? paint(shown, { fg: COLORS.blue, bold: true }) : '',
+  };
+}
+
 /**
  * Header rows: one row when the terminal is wide enough, two rows otherwise.
  * The two-row layout is used for every tab at a given width so switching tabs
- * does not make the body jump. Period pills appear on the second row in
- * Trending when they do not fit next to the brand.
+ * does not make the body jump. Period pills (Trending), the active topic
+ * chip (Trending search) and the filter/sort chip (Catalogue) sit on the
+ * second row when they do not fit next to the brand.
  */
 function renderHeaderLines({ state, width, paint }) {
   const view = VIEWS.includes(state.view) ? state.view : 'trending';
@@ -303,11 +339,35 @@ function renderHeaderLines({ state, width, paint }) {
   const views = renderViewTabs(view, paint);
   const viewsWidth = viewTabsWidth();
   const periodsWidth = periodTabsWidth();
+  const topic = view === 'trending' && state.topic?.active ? state.topic : null;
 
   if (width >= SINGLE_ROW_MIN_WIDTH) {
     if (view === 'trending') {
-      const gap = Math.max(2, width - BRAND_WIDTH - viewsWidth - 2 - periodsWidth);
-      return [brand + ' '.repeat(gap) + views + '  ' + renderPeriodTabs(state, paint)];
+      const maxTrailing = Math.max(1, width - BRAND_WIDTH - viewsWidth - 4);
+      let trailingStyled;
+      let trailingWidth;
+      if (topic) {
+        const chip = renderTopicChip(topic, maxTrailing, paint);
+        trailingStyled = chip.styled;
+        trailingWidth = visibleWidth(chip.plain);
+      } else {
+        trailingStyled = renderPeriodTabs(state, paint);
+        trailingWidth = periodsWidth;
+      }
+      const gap = Math.max(2, width - BRAND_WIDTH - viewsWidth - 2 - trailingWidth);
+      return [brand + ' '.repeat(gap) + views + '  ' + trailingStyled];
+    }
+    if (view === 'catalogue') {
+      const maxChip = Math.max(0, width - BRAND_WIDTH - viewsWidth - 4);
+      const chip = renderCatalogueChip(state, maxChip, paint);
+      if (chip.plain) {
+        const gap1 = 2;
+        const gap2 = Math.max(
+          1,
+          width - BRAND_WIDTH - visibleWidth(chip.plain) - viewsWidth - gap1,
+        );
+        return [brand + ' '.repeat(gap1) + chip.styled + ' '.repeat(gap2) + views];
+      }
     }
     const gap = Math.max(1, width - BRAND_WIDTH - viewsWidth);
     return [brand + ' '.repeat(gap) + views];
@@ -315,10 +375,18 @@ function renderHeaderLines({ state, width, paint }) {
 
   const gap = Math.max(1, width - BRAND_WIDTH - viewsWidth);
   const row1 = brand + ' '.repeat(gap) + views;
-  const row2 =
-    view === 'trending'
-      ? ' '.repeat(Math.max(0, width - periodsWidth)) + renderPeriodTabs(state, paint)
-      : '';
+  let row2 = '';
+  if (view === 'trending') {
+    if (topic) {
+      const chip = renderTopicChip(topic, width, paint);
+      row2 = ' '.repeat(Math.max(0, width - visibleWidth(chip.plain))) + chip.styled;
+    } else {
+      row2 = ' '.repeat(Math.max(0, width - periodsWidth)) + renderPeriodTabs(state, paint);
+    }
+  } else if (view === 'catalogue') {
+    const chip = renderCatalogueChip(state, width, paint);
+    row2 = ' '.repeat(Math.max(0, width - visibleWidth(chip.plain))) + chip.styled;
+  }
   return [row1, row2];
 }
 
@@ -326,29 +394,37 @@ function renderHeaderLines({ state, width, paint }) {
 /* Footer hints                                                                */
 /* -------------------------------------------------------------------------- */
 
-function hintTokensFor(view, browser) {
+function hintTokensFor(view, browser, { filtering = false, topicActive = false } = {}) {
   if (view === 'catalogue') {
-    return [
+    const tokens = [
       { key: '↑↓', label: 'move', priority: 1 },
       { key: 'Enter', label: 'folder', priority: 2 },
       { key: 'u', label: 'update', priority: 3 },
-      { key: 'x', label: 'remove', priority: 4 },
-      { key: 't', label: 'tags', priority: 5 },
-      { key: 'b', label: browser === 'zen' ? 'Little Zen' : 'open', priority: 6 },
-      { key: 'Tab', label: 'tabs', priority: 7 },
-      { key: 'q', label: 'quit', priority: 8 },
+      { key: 'Tab', label: 'tabs', priority: 4 },
+      { key: '/', label: 'filter', priority: 5 },
+      { key: 's', label: 'sort', priority: 6 },
+      { key: 'a', label: 'add', priority: 7 },
+      { key: '?', label: 'help', priority: 8 },
+      { key: 'x', label: 'remove', priority: 9 },
+      { key: 't', label: 'tags', priority: 10 },
+      { key: 'd', label: 'redownload', priority: 11 },
+      { key: 'b', label: browser === 'zen' ? 'Little Zen' : 'open', priority: 12 },
+      { key: 'q', label: 'quit', priority: 13 },
     ];
+    if (filtering) tokens.push({ key: 'Esc', label: 'clear filter', priority: 0 });
+    return tokens;
   }
   if (view === 'downloads') {
     return [
       { key: '↑↓', label: 'move', priority: 1 },
       { key: 'x', label: 'cancel', priority: 2 },
       { key: 'Enter', label: 'folder', priority: 3 },
-      { key: 'Tab', label: 'tabs', priority: 4 },
-      { key: 'q', label: 'quit', priority: 5 },
+      { key: '?', label: 'help', priority: 4 },
+      { key: 'Tab', label: 'tabs', priority: 5 },
+      { key: 'q', label: 'quit', priority: 6 },
     ];
   }
-  return [
+  const tokens = [
     { key: '↑↓', label: 'move', priority: 1 },
     { key: 'Enter', label: browser === 'zen' ? 'Little Zen' : 'open', priority: 2 },
     { key: 'd', label: 'download', priority: 3 },
@@ -356,8 +432,21 @@ function hintTokensFor(view, browser) {
     { key: 'Tab', label: 'tabs', priority: 5 },
     { key: '←→', label: 'page', priority: 6 },
     { key: 't', label: 'period', priority: 7 },
-    { key: 'r', label: 'refresh', priority: 8 },
-    { key: 'q', label: 'quit', priority: 9 },
+    { key: 's', label: 'tag search', priority: 8 },
+    { key: 'r', label: 'refresh', priority: 9 },
+    { key: '?', label: 'help', priority: 10 },
+    { key: 'q', label: 'quit', priority: 11 },
+  ];
+  if (topicActive) tokens.push({ key: 'Esc', label: 'trending', priority: 0 });
+  return tokens;
+}
+
+function helpTokens() {
+  return [
+    { key: '?/Esc', label: 'close', priority: 1 },
+    { key: '↑↓', label: 'scroll', priority: 2 },
+    { key: 'PgUp/PgDn', label: 'page', priority: 3 },
+    { key: 'g/G', label: 'top/end', priority: 4 },
   ];
 }
 
@@ -365,6 +454,27 @@ function promptTokens(prompt) {
   if (prompt.type === 'tags') {
     return [
       { key: 'Enter', label: 'save', priority: 1 },
+      { key: 'Esc', label: 'cancel', priority: 2 },
+      { key: 'Ctrl+U', label: 'clear', priority: 3 },
+    ];
+  }
+  if (prompt.type === 'filter') {
+    return [
+      { key: 'Enter', label: 'apply', priority: 1 },
+      { key: 'Esc', label: 'revert', priority: 2 },
+      { key: 'Ctrl+U', label: 'clear', priority: 3 },
+    ];
+  }
+  if (prompt.type === 'add') {
+    return [
+      { key: 'Enter', label: 'add', priority: 1 },
+      { key: 'Esc', label: 'cancel', priority: 2 },
+      { key: 'Ctrl+U', label: 'clear', priority: 3 },
+    ];
+  }
+  if (prompt.type === 'topic') {
+    return [
+      { key: 'Enter', label: 'search', priority: 1 },
       { key: 'Esc', label: 'cancel', priority: 2 },
       { key: 'Ctrl+U', label: 'clear', priority: 3 },
     ];
@@ -747,9 +857,11 @@ function renderDownloadItemLines({ job, number, selected, width, spinnerFrame, p
 /* Panels (loading, empty, error, prompt)                                      */
 /* -------------------------------------------------------------------------- */
 
-function renderLoadingPanel({ state, width, rows, spinnerFrame, paint }) {
+function renderLoadingPanel({ state, width, rows, spinnerFrame, paint, topic = null }) {
   const spinner = SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length];
-  const titlePlain = `Fetching GitHub Trending · ${PERIOD_META[state.period].label}…`;
+  const titlePlain = topic
+    ? `Fetching GitHub topic #${topic.slug}…`
+    : `Fetching GitHub Trending · ${PERIOD_META[state.period].label}…`;
   const subtitlePlain = 'This usually takes a second.';
   const entries = [
     {
@@ -829,7 +941,16 @@ function renderPanel({
   return centerBlock(indented, rows);
 }
 
-function renderEmptyTrendingPanel({ width, rows, paint }) {
+function renderEmptyTrendingPanel({ width, rows, paint, topic = null }) {
+  if (topic) {
+    return renderPanel({
+      title: `No repositories for #${topic.slug}.`,
+      paragraphs: [{ text: 'Try another tag with s, or press Esc to go back to Trending.' }],
+      width,
+      rows,
+      paint,
+    });
+  }
   return renderPanel({
     title: 'Nothing trending right now.',
     paragraphs: [{ text: 'Pick another time period (t) or refresh (r).' }],
@@ -839,12 +960,14 @@ function renderEmptyTrendingPanel({ width, rows, paint }) {
   });
 }
 
-function renderErrorPanel({ message, width, rows, paint }) {
+function renderErrorPanel({ message, width, rows, paint, topic = null }) {
   return renderPanel({
-    title: "▲ Couldn't load GitHub Trending",
+    title: topic ? `▲ Couldn't load #${topic.slug}` : "▲ Couldn't load GitHub Trending",
     titleStyle: { fg: COLORS.red, bold: true },
     paragraphs: [{ text: message }],
-    hint: 'Press r to retry, or pick another time period with 1–3 / t.',
+    hint: topic
+      ? 'Press r to retry, or Esc to go back to Trending.'
+      : 'Press r to retry, or pick another time period with 1–3 / t.',
     width,
     rows,
     paint,
@@ -857,10 +980,25 @@ function renderEmptyCataloguePanel({ state, width, rows, paint }) {
     title: 'No downloaded repositories yet',
     paragraphs: [
       { text: 'Open Trending with Tab, then press d on a repository to download it.' },
+      { text: 'Press a to add owner/repo or a GitHub URL.' },
       { text: 'Packages are cloned into:', style: { dim: true } },
       { text: libraryDir, style: { fg: COLORS.blue } },
     ],
     hint: 'Shift+D opens the downloads queue.',
+    width,
+    rows,
+    paint,
+  });
+}
+
+function renderNoMatchesPanel({ query, width, rows, paint }) {
+  return renderPanel({
+    title: `No packages match "${query}".`,
+    paragraphs: [
+      { text: 'Try another search, or press Esc to clear the filter.' },
+      { text: 'Use #tag to match a tag, or / to edit the filter.' },
+    ],
+    hint: 'Press a to add a repository, s to change the sort.',
     width,
     rows,
     paint,
@@ -933,36 +1071,225 @@ function renderConfirmPrompt({ prompt, width, rows, libraryDir, paint }) {
   );
 }
 
-function renderTagsPrompt({ prompt, width, rows, paint }) {
+/**
+ * Shared renderer for the editable text prompts (tags, catalogue filter,
+ * add repository, topic search). Shows the prompt title, a wrapped hint, the
+ * input line and one optional live info/error line.
+ */
+function renderTextPrompt({ prompt, state, width, rows, paint }) {
   const indent = Math.max(2, Math.min(8, Math.floor(width * 0.08)));
   const textWidth = Math.max(10, width - indent * 2);
-  const entry = prompt.entry;
   const value = String(prompt.value ?? '');
 
-  const titlePlain = truncate(`Tags for ${entry.fullName}`, textWidth);
-  const hintLines = limitWrapped(
-    'Comma-separated tags, e.g. ai, agents, cli. Press Enter to save.',
-    textWidth,
-    Math.max(1, rows - 5),
-  );
+  let titlePlain = '';
+  let hintText = '';
+  let info = '';
+  let infoTone = 'dim';
+
+  if (prompt.type === 'tags') {
+    titlePlain = `Tags for ${prompt.entry?.fullName ?? ''}`;
+    hintText = 'Comma-separated tags, e.g. ai, agents, cli. Press Enter to save.';
+  } else if (prompt.type === 'filter') {
+    titlePlain = 'Filter catalogue';
+    hintText = 'Match name, owner, language, #tag or description. Enter keeps it, Esc reverts.';
+    const trimmed = value.trim();
+    const visibleCount = visibleCatalogue({ ...state, catalogueQuery: value }).length;
+    const total = Array.isArray(state.catalogue) ? state.catalogue.length : 0;
+    if (trimmed) {
+      info = `${visibleCount} of ${total} ${total === 1 ? 'package matches' : 'packages match'}.`;
+      infoTone = 'info';
+    } else {
+      info = `${total} ${total === 1 ? 'package' : 'packages'} in the catalogue.`;
+      infoTone = 'dim';
+    }
+  } else if (prompt.type === 'add') {
+    titlePlain = 'Add a repository';
+    hintText = 'Enter owner/repo or a GitHub URL (e.g. microsoft/vscode).';
+    if (prompt.error) {
+      info = prompt.error;
+      infoTone = 'error';
+    }
+  } else if (prompt.type === 'topic') {
+    titlePlain = 'Search GitHub by tag';
+    hintText = 'Type a topic tag, e.g. ai, cli or react. Enter browses github.com/topics.';
+    if (prompt.error) {
+      info = prompt.error;
+      infoTone = 'error';
+    } else {
+      const slug = normalizeTopicSlug(value);
+      if (slug) info = `Topic: #${slug}`;
+    }
+  }
+
+  const infoLines = info ? limitWrapped(info, textWidth, 2) : [];
+  // title + blank + hint lines + blank + input + info lines must fit in rows.
+  const reserved = 4 + infoLines.length;
+  const hintLines = limitWrapped(hintText, textWidth, Math.max(1, rows - reserved));
   const shownValue = truncateStart(value, Math.max(1, textWidth - 3));
   const inputLine =
     paint('>', { bold: true, fg: COLORS.green }) +
     ' ' +
     paint(shownValue, { fg: COLORS.blue }) +
     paint('▌', { fg: COLORS.green });
+  const infoStyle =
+    infoTone === 'error'
+      ? { fg: COLORS.red, bold: true }
+      : infoTone === 'info'
+        ? { fg: COLORS.blue }
+        : { dim: true };
 
   const lines = [
-    paint(titlePlain, { bold: true }),
+    paint(truncate(titlePlain, textWidth), { bold: true }),
     '',
-    ...hintLines.map((line) => paint(line, { dim: true })),
+    ...hintLines.map((line) => (line ? paint(line, { dim: true }) : '')),
     '',
     inputLine,
+    ...infoLines.map((line) => (line ? paint(line, infoStyle) : '')),
   ];
   return centerBlock(
     lines.map((line) => (line ? ' '.repeat(indent) + line : '')),
     rows,
   );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Help overlay                                                                */
+/* -------------------------------------------------------------------------- */
+
+function helpEntriesFor(view) {
+  const entries = [];
+  if (view === 'catalogue') {
+    entries.push(
+      { header: 'Catalogue' },
+      { keys: '↑/k, ↓/j', label: 'Move between packages' },
+      { keys: 'PgUp/PgDn', label: 'Move a page (also ←/h and →/l)' },
+      { keys: 'Home/End, g/G', label: 'First or last package' },
+      { keys: 'Enter / o', label: 'Open the package folder in Explorer' },
+      { keys: 'u', label: 'Update the package (git pull --ff-only)' },
+      { keys: 'x / Delete', label: 'Remove the package and its folder (asks first)' },
+      { keys: 't', label: 'Edit tags' },
+      { keys: 'b', label: 'Open the repository page in the browser' },
+      { keys: 'd / R', label: 'Re-download a package whose folder is missing' },
+      { keys: 'a', label: 'Add a repository by owner/repo or GitHub URL' },
+      { keys: '/', label: 'Filter by name, owner, language, #tag or description' },
+      { keys: 's', label: 'Cycle sort: Recent, Updated, Name, Stars, Language' },
+      { keys: 'r', label: 'Reload the catalogue from disk' },
+    );
+  } else if (view === 'downloads') {
+    entries.push(
+      { header: 'Downloads' },
+      { keys: '↑/k, ↓/j', label: 'Move between jobs' },
+      { keys: 'PgUp/PgDn', label: 'Move a page (also ←/h and →/l)' },
+      { keys: 'Home/End, g/G', label: 'First or last job' },
+      { keys: 'x / Delete', label: 'Cancel the selected queued or running job' },
+      { keys: 'Enter / o', label: 'Open the folder of a finished download' },
+    );
+  } else {
+    entries.push(
+      { header: 'Trending' },
+      { keys: '↑/k, ↓/j', label: 'Move between repositories' },
+      { keys: '←/h, →/l', label: 'Previous or next page (also PgUp/PgDn, p/n)' },
+      { keys: 'Home/End, g/G', label: 'First or last repository' },
+      { keys: '1 / 2 / 3', label: 'Daily, weekly or monthly trending' },
+      { keys: 't', label: 'Next time period (also leaves a tag search)' },
+      { keys: 'Enter', label: 'Open the repository in Little Zen' },
+      { keys: 'd', label: 'Download the selected repository (asks first)' },
+      { keys: 'r', label: 'Refresh the current list (bypasses the cache)' },
+      { keys: 's', label: 'Search repositories by GitHub topic tag' },
+      { keys: 'Esc', label: 'Leave a topic search and return to Trending' },
+    );
+  }
+  entries.push(
+    { header: 'Every tab' },
+    { keys: 'Tab/Shift+Tab', label: 'Cycle Trending, Catalogue and Downloads' },
+    { keys: 'D', label: 'Open the Downloads queue from any tab' },
+    { keys: '?', label: 'Open or close this help' },
+    { keys: 'q / Ctrl+C', label: 'Quit (Ctrl+C also works inside dialogs)' },
+    { keys: 'Esc', label: 'Close help or a dialog, clear a filter, or go back a tab' },
+    { header: 'Dialogs and text prompts' },
+    { keys: '←/→, h/l', label: 'Choose Yes or No in a confirmation' },
+    { keys: 'Enter', label: 'Activate the highlighted choice, save input or run a search' },
+    { keys: 'y / n', label: 'Answer a confirmation directly' },
+    { keys: 'Backspace', label: 'Delete the last character in a text prompt' },
+    { keys: 'Ctrl+U', label: 'Clear a text prompt' },
+    { keys: 'Esc', label: 'Cancel a dialog without changing anything' },
+  );
+  return entries;
+}
+
+function buildHelpLines({ view, width, paint }) {
+  const entries = helpEntriesFor(view);
+  const keyCol = Math.min(
+    14,
+    entries.reduce((max, item) => (item.keys ? Math.max(max, visibleWidth(item.keys)) : max), 0),
+  );
+  const gap = 2;
+  const labelWidth = Math.max(8, width - keyCol - gap);
+  const lines = [];
+  for (const item of entries) {
+    if (item.header) {
+      if (lines.length > 0) lines.push({ plain: '', styled: '' });
+      lines.push({
+        plain: item.header,
+        styled: paint(item.header, { bold: true, fg: COLORS.yellow }),
+      });
+      continue;
+    }
+    for (const [index, part] of wrapText(item.label, labelWidth).entries()) {
+      const keyText = index === 0 ? item.keys.padEnd(keyCol, ' ') : ' '.repeat(keyCol);
+      const plain = `${keyText}${' '.repeat(gap)}${part}`;
+      const styled =
+        (index === 0 ? paint(keyText, { bold: true, fg: COLORS.blue }) : keyText) +
+        ' '.repeat(gap) +
+        part;
+      lines.push({ plain, styled });
+    }
+  }
+  return lines;
+}
+
+function helpGeometry(width, rows) {
+  const indent = Math.max(2, Math.min(6, Math.floor(width * 0.06)));
+  const textWidth = Math.max(10, width - indent * 2);
+  const visibleRows = Math.max(1, rows - 2); // title + blank line
+  return { indent, textWidth, visibleRows };
+}
+
+/**
+ * Highest useful help scroll offset for the current view and terminal size
+ * (rows is the full terminal height, the same value passed to renderApp).
+ * The app clamps state.helpScroll with this after drawing so G/End can be
+ * stepped back with k or PgUp.
+ */
+export function maxHelpScroll({ view = 'trending', width = 100, rows = 30 } = {}) {
+  const cols = Math.max(1, Math.floor(Number(width) || 0));
+  const height = Math.max(1, Math.floor(Number(rows) || 0));
+  const headerRows = cols >= SINGLE_ROW_MIN_WIDTH ? 1 : 2;
+  const bodyRows = Math.max(1, height - headerRows - 3);
+  const { textWidth, visibleRows } = helpGeometry(cols, bodyRows);
+  const lines = buildHelpLines({ view, width: textWidth, paint: (text) => text });
+  return Math.max(0, lines.length - visibleRows);
+}
+
+function renderHelpOverlay({ state, view, width, rows, paint }) {
+  const { indent, textWidth, visibleRows } = helpGeometry(width, rows);
+  const lines = buildHelpLines({ view, width: textWidth, paint });
+  const viewLabel = VIEW_META.find((item) => item.id === view)?.label ?? 'Trending';
+  const title = truncate(`Keys — ${viewLabel}`, textWidth);
+  const maxScroll = Math.max(0, lines.length - visibleRows);
+  const scroll = clamp(Math.floor(Number(state.helpScroll) || 0), 0, maxScroll);
+  const slice = lines.slice(scroll, scroll + visibleRows);
+  const out = [
+    ' '.repeat(indent) + paint(title, { bold: true, fg: COLORS.green }),
+    '',
+    ...slice.map((line) => (line.plain ? ' '.repeat(indent) + line.styled : '')),
+  ];
+  return {
+    lines: fitBody(out, rows),
+    scroll,
+    shown: slice.length,
+    total: lines.length,
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1031,13 +1358,17 @@ export function renderApp({
   const rule = paint('─'.repeat(cols), { dim: true });
 
   // ---- Trending layout ----------------------------------------------------
-  const entry = state.cache?.[state.period] ?? {
-    items: [],
-    fetchedAt: null,
-    loading: false,
-    error: null,
-  };
-  const items = entry.items ?? [];
+  const topicActive = view === 'trending' && Boolean(state.topic?.active);
+  const topic = topicActive ? state.topic : null;
+  const entry = topicActive
+    ? state.topic
+    : (state.cache?.[state.period] ?? {
+        items: [],
+        fetchedAt: null,
+        loading: false,
+        error: null,
+      });
+  const items = Array.isArray(entry.items) ? entry.items : [];
   const total = items.length;
   const selected = total > 0 ? clamp(state.selected, 0, total - 1) : 0;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
@@ -1051,11 +1382,16 @@ export function renderApp({
 
   // ---- Catalogue / downloads layout ---------------------------------------
   const catalogue = Array.isArray(state.catalogue) ? state.catalogue : [];
+  const catalogueVisible = visibleCatalogue(state);
   const catTotal = catalogue.length;
-  const catSelected = catTotal > 0 ? clamp(state.catalogueSelected ?? 0, 0, catTotal - 1) : 0;
-  const catWindow = layoutWindow(catTotal, catSelected, capacity);
-  const catFirst = catTotal > 0 ? catWindow.start + 1 : 0;
-  const catLast = catTotal > 0 ? catWindow.start + catWindow.visible : 0;
+  const catVisibleTotal = catalogueVisible.length;
+  const catSelected =
+    catVisibleTotal > 0 ? clamp(state.catalogueSelected ?? 0, 0, catVisibleTotal - 1) : 0;
+  const catWindow = layoutWindow(catVisibleTotal, catSelected, capacity);
+  const catFirst = catVisibleTotal > 0 ? catWindow.start + 1 : 0;
+  const catLast = catVisibleTotal > 0 ? catWindow.start + catWindow.visible : 0;
+  const catalogueQuery = String(state.catalogueQuery ?? '').trim();
+  const filtering = catalogueQuery.length > 0;
 
   const jobs = Array.isArray(state.jobs) ? state.jobs : [];
   const jobTotal = jobs.length;
@@ -1066,7 +1402,11 @@ export function renderApp({
 
   // ---- Body ---------------------------------------------------------------
   let body = [];
-  if (prompt) {
+  let helpInfo = null;
+  if (state.helpOpen) {
+    helpInfo = renderHelpOverlay({ state, view, width: cols, rows: bodyRows, paint });
+    body = helpInfo.lines;
+  } else if (prompt) {
     if (prompt.type === 'download' || prompt.type === 'remove') {
       body = renderConfirmPrompt({
         prompt,
@@ -1076,16 +1416,16 @@ export function renderApp({
         paint,
       });
     } else {
-      body = renderTagsPrompt({ prompt, width: cols, rows: bodyRows, paint });
+      body = renderTextPrompt({ prompt, state, width: cols, rows: bodyRows, paint });
     }
   } else if (view === 'trending') {
     if (total === 0) {
       if (entry.error && !entry.loading) {
-        body = renderErrorPanel({ message: entry.error, width: cols, rows: bodyRows, paint });
+        body = renderErrorPanel({ message: entry.error, width: cols, rows: bodyRows, paint, topic });
       } else if (entry.loading || entry.fetchedAt == null) {
-        body = renderLoadingPanel({ state, width: cols, rows: bodyRows, spinnerFrame, paint });
+        body = renderLoadingPanel({ state, width: cols, rows: bodyRows, spinnerFrame, paint, topic });
       } else {
-        body = renderEmptyTrendingPanel({ width: cols, rows: bodyRows, paint });
+        body = renderEmptyTrendingPanel({ width: cols, rows: bodyRows, paint, topic });
       }
     } else {
       for (let i = pageWindow.start; i < pageWindow.start + pageWindow.visible; i += 1) {
@@ -1105,12 +1445,14 @@ export function renderApp({
   } else if (view === 'catalogue') {
     if (catTotal === 0) {
       body = renderEmptyCataloguePanel({ state, width: cols, rows: bodyRows, paint });
+    } else if (catVisibleTotal === 0) {
+      body = renderNoMatchesPanel({ query: catalogueQuery, width: cols, rows: bodyRows, paint });
     } else {
       for (let i = catWindow.start; i < catWindow.start + catWindow.visible; i += 1) {
         if (i > catWindow.start) body.push(rule);
         body.push(
           ...renderCatalogueItemLines({
-            entry: catalogue[i],
+            entry: catalogueVisible[i],
             number: i + 1,
             selected: i === catSelected,
             width: cols,
@@ -1146,17 +1488,24 @@ export function renderApp({
   const spinner = SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length];
 
   let rightPlain = '';
-  if (view === 'trending') {
+  if (state.helpOpen && helpInfo) {
+    rightPlain = `lines ${helpInfo.total === 0 ? 0 : helpInfo.scroll + 1}–${
+      helpInfo.scroll + helpInfo.shown
+    } of ${helpInfo.total}`;
+  } else if (view === 'trending') {
     if (total > 0) {
-      rightPlain = `${first}–${last} of ${total} · p.${page + 1}/${pages}`;
+      // A trailing "+" means another page can be loaded on demand.
+      const more = entry.exhausted === true ? '' : '+';
+      rightPlain = `${first}–${last} of ${total} · p.${page + 1}/${pages}${more}`;
       if (cols >= 84 && entry.fetchedAt != null) {
         rightPlain += ` · ${formatClock(entry.fetchedAt)}`;
       }
     }
   } else if (view === 'catalogue') {
     if (catTotal > 0) {
-      const missing = catalogue.filter((item) => item.available === false).length;
-      rightPlain = `${catFirst}–${catLast} of ${catTotal}`;
+      const missing = catalogueVisible.filter((item) => item.available === false).length;
+      rightPlain = `${catFirst}–${catLast} of ${catVisibleTotal}`;
+      if (filtering) rightPlain += ` · ${catTotal - catVisibleTotal} hidden`;
       if (missing > 0) rightPlain += ` · ${missing} missing`;
     }
   } else if (jobTotal > 0) {
@@ -1174,12 +1523,14 @@ export function renderApp({
   const leftBudget = Math.max(0, cols - rightWidth - (rightWidth > 0 ? 2 : 0));
 
   let left;
-  if (prompt) {
+  if (state.helpOpen) {
+    left = renderHintTokens(helpTokens(), leftBudget, paint);
+  } else if (prompt) {
     left = renderHintTokens(promptTokens(prompt), leftBudget, paint);
   } else if (view === 'trending' && entry.loading) {
-    const periodLabel = PERIOD_META[state.period].label.toLowerCase();
+    const listLabel = topic ? `#${topic.slug}` : PERIOD_META[state.period].label.toLowerCase();
     const text = truncate(
-      `${spinner} ${total > 0 ? `Refreshing ${periodLabel}…` : `Loading ${periodLabel}…`}`,
+      `${spinner} ${total > 0 ? `Refreshing ${listLabel}…` : `Loading ${listLabel}…`}`,
       leftBudget,
     );
     left = { plain: text, styled: paint(text, { fg: COLORS.blue }) };
@@ -1195,11 +1546,24 @@ export function renderApp({
   } else if (view !== 'downloads' && activeJob) {
     const text = summarizeActiveJob(activeJob, spinner, leftBudget);
     left = { plain: text, styled: paint(text, { fg: COLORS.blue }) };
-  } else if (view === 'trending' && total > 0 && entry.error) {
-    const text = truncate(`▲ ${entry.error}  (r to retry)`, leftBudget);
+  } else if (view === 'trending' && total > 0 && entry.loadingMore) {
+    const listLabel = topic
+      ? `#${topic.slug}`
+      : `${PERIOD_META[state.period].label.toLowerCase()} trending`;
+    const text = truncate(`${spinner} Loading more ${listLabel}…`, leftBudget);
+    left = { plain: text, styled: paint(text, { fg: COLORS.blue }) };
+  } else if (view === 'trending' && total > 0 && (entry.error || entry.moreError)) {
+    const text = truncate(
+      entry.error ? `▲ ${entry.error}  (r to retry)` : `▲ ${entry.moreError}  (l to retry)`,
+      leftBudget,
+    );
     left = { plain: text, styled: paint(text, { fg: COLORS.red }) };
   } else {
-    left = renderHintTokens(hintTokensFor(view, state.browser), leftBudget, paint);
+    left = renderHintTokens(
+      hintTokensFor(view, state.browser, { filtering, topicActive }),
+      leftBudget,
+      paint,
+    );
   }
 
   const gap = Math.max(0, cols - visibleWidth(left.plain) - rightWidth);

@@ -8,7 +8,13 @@ import readline from 'node:readline';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 
-import { fetchTrending } from './trending.js';
+import {
+  fetchTrending,
+  fetchTrendingMore,
+  fetchTopic,
+  nextTrendingLanguages,
+  TRENDING_MORE_MAX_BATCHES,
+} from './trending.js';
 import { openUrl, openFolderInExplorer } from './browser.js';
 import {
   resolveLibraryDir,
@@ -27,6 +33,15 @@ import {
   fetchStarted,
   fetchSucceeded,
   fetchFailed,
+  topicFetchStarted,
+  topicFetchSucceeded,
+  topicFetchFailed,
+  appendMoreStarted,
+  appendMoreSucceeded,
+  appendMoreFailed,
+  appendMoreCancelled,
+  appendMoreTopicSucceeded,
+  appendMoreTopicFailed,
   isCacheFresh,
   setStatus,
   clearStatus,
@@ -34,7 +49,7 @@ import {
   setJobs,
   STATUS_TTL_MS,
 } from './state.js';
-import { renderApp, SPINNER_FRAMES } from './ui.js';
+import { renderApp, maxHelpScroll, SPINNER_FRAMES } from './ui.js';
 
 const ALT_SCREEN_ON = '\x1b[?1049h';
 const ALT_SCREEN_OFF = '\x1b[?1049l';
@@ -59,6 +74,8 @@ const RESTORE = `\x1b[0m${SHOW_CURSOR}${ENABLE_WRAP}${SYNC_END}${ALT_SCREEN_OFF}
  * @param {NodeJS.ReadStream} [options.stdin]
  * @param {NodeJS.WriteStream} [options.stdout]
  * @param {(since: string, ctx: { signal: AbortSignal }) => Promise<{items: object[], fetchedAt: number}>} [options.fetchImpl]
+ * @param {(since: string, ctx: { languages: string[], exclude: string[], signal: AbortSignal }) => Promise<{items: object[], languages?: string[], fetchedAt?: number}>} [options.fetchMoreImpl]
+ * @param {(slug: string, ctx: { signal: AbortSignal, page: number }) => Promise<{items: object[], fetchedAt?: number, page?: number, exhausted?: boolean}>} [options.fetchTopicImpl]
  * @param {typeof openUrl} [options.openUrlImpl]
  * @param {typeof openFolderInExplorer} [options.openFolderImpl]
  * @param {NodeJS.ProcessEnv} [options.env]
@@ -74,6 +91,8 @@ export function runTui({
   stdin = process.stdin,
   stdout = process.stdout,
   fetchImpl,
+  fetchMoreImpl,
+  fetchTopicImpl,
   openUrlImpl = openUrl,
   openFolderImpl = openFolderInExplorer,
   env = process.env,
@@ -83,6 +102,13 @@ export function runTui({
   const useColor = color ?? (!noColor && env.TERM !== 'dumb');
   const doFetch =
     fetchImpl ?? ((since, { signal }) => fetchTrending({ since, signal }));
+  const doFetchMore =
+    fetchMoreImpl ??
+    ((since, { languages, exclude, signal }) =>
+      fetchTrendingMore({ since, languages, exclude, signal }));
+  const doTopicFetch =
+    fetchTopicImpl ??
+    ((slug, { signal, page }) => fetchTopic({ tag: slug, page, signal }));
   const libraryRoot = path.resolve(libraryDir || resolveLibraryDir({ env }));
 
   let initialCatalogue = [];
@@ -107,6 +133,9 @@ export function runTui({
     resolveDone = resolve;
   });
   const inFlight = new Map(); // period -> AbortController
+  const moreInFlight = new Map(); // "trending:<period>" -> AbortController
+  let topicRequest = null; // { slug, controller } for the active topic search
+  let topicMore = null; // { slug, controller } for a lazy topic page batch
 
   function dimensions() {
     return {
@@ -115,9 +144,29 @@ export function runTui({
     };
   }
 
+  function abortTopicMore() {
+    if (!topicMore) return;
+    const request = topicMore;
+    topicMore = null;
+    try {
+      request.controller.abort();
+    } catch {
+      /* ignore */
+    }
+  }
+
   function draw() {
     if (closed) return;
     const { width, height } = dimensions();
+    if (state.helpOpen) {
+      // Keep helpScroll on the real last page so k/PgUp can step back from G.
+      const max = maxHelpScroll({ view: state.view, width, rows: height });
+      const current = Number.isFinite(Number(state.helpScroll))
+        ? Math.floor(Number(state.helpScroll))
+        : 0;
+      const clamped = Math.min(Math.max(0, current), max);
+      if (clamped !== state.helpScroll) state = { ...state, helpScroll: clamped };
+    }
     const frame = renderApp({
       state,
       width,
@@ -168,11 +217,42 @@ export function runTui({
   /* Trending data                                                          */
   /* ---------------------------------------------------------------------- */
 
+  function abortMoreFor(periodId) {
+    const key = `trending:${periodId}`;
+    const controller = moreInFlight.get(key);
+    if (!controller) return;
+    moreInFlight.delete(key);
+    try {
+      controller.abort();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function abortOtherMore(periodId) {
+    for (const key of [...moreInFlight.keys()]) {
+      if (key === `trending:${periodId}`) continue;
+      const controller = moreInFlight.get(key);
+      moreInFlight.delete(key);
+      try {
+        controller.abort();
+      } catch {
+        /* ignore */
+      }
+      // Do not leave the abandoned period stuck on "loading more": it can be
+      // revisited later and should be able to request another batch.
+      const otherPeriod = key.startsWith('trending:') ? key.slice('trending:'.length) : '';
+      if (otherPeriod) state = appendMoreCancelled(state, otherPeriod);
+    }
+  }
+
   function ensureData(periodId, force = false) {
     if (closed || inFlight.has(periodId)) return;
     const entry = state.cache[periodId];
     if (!force && isCacheFresh(entry)) return;
 
+    abortMoreFor(periodId);
+    abortOtherMore(periodId);
     state = fetchStarted(state, periodId);
     const controller = new AbortController();
     inFlight.set(periodId, controller);
@@ -196,6 +276,197 @@ export function runTui({
             : err?.message || String(err);
         state = fetchFailed(state, periodId, message);
         draw();
+      });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Topic search (Trending "s")                                            */
+  /* ---------------------------------------------------------------------- */
+
+  function ensureTopic(slug, query = slug, force = false) {
+    if (closed || !slug) return;
+    const current = state.topic;
+    if (!force && current?.active && current.slug === slug && isCacheFresh(current)) return;
+
+    // A newer search supersedes any request still in flight.
+    if (topicRequest) {
+      try {
+        topicRequest.controller.abort();
+      } catch {
+        /* ignore */
+      }
+      topicRequest = null;
+    }
+    abortTopicMore();
+
+    state = topicFetchStarted(state, { slug, query });
+    const controller = new AbortController();
+    const request = { slug, controller };
+    topicRequest = request;
+    draw();
+
+    Promise.resolve()
+      .then(() => doTopicFetch(slug, { signal: controller.signal }))
+      .then((result) => {
+        if (closed || topicRequest !== request) return;
+        topicRequest = null;
+        state = topicFetchSucceeded(state, {
+          slug,
+          items: result?.items ?? [],
+          fetchedAt: result?.fetchedAt ?? Date.now(),
+          pagesFetched: result?.page ?? 1,
+          exhausted: result?.exhausted,
+        });
+        draw();
+      })
+      .catch((err) => {
+        if (closed || topicRequest !== request) return;
+        topicRequest = null;
+        const message =
+          err?.name === 'AbortError'
+            ? 'The request was cancelled.'
+            : err?.message || String(err);
+        state = topicFetchFailed(state, { slug, error: message });
+        draw();
+      });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Lazy retrieval of additional pages                                     */
+  /* ---------------------------------------------------------------------- */
+
+  function ensureDataMore(action) {
+    if (closed) return;
+    const periodId = action.period;
+    const key = `trending:${periodId}`;
+    if (moreInFlight.has(key)) return;
+    const entry = state.cache?.[periodId];
+    if (!entry || !entry.loadingMore) return;
+    const requested = Array.isArray(action.languages) ? action.languages : [];
+    if (requested.length === 0) {
+      state = appendMoreSucceeded(state, periodId, { items: [], languages: [], exhausted: true });
+      draw();
+      return;
+    }
+    const controller = new AbortController();
+    moreInFlight.set(key, controller);
+    const knownLanguages = Array.isArray(entry.languagesFetched) ? entry.languagesFetched : [];
+    const exclude = new Set(
+      (entry.items ?? []).map((item) => String(item.fullName ?? '').toLowerCase()),
+    );
+
+    Promise.resolve()
+      .then(async () => {
+        let languages = requested;
+        const fetched = [];
+        const collected = [];
+        for (
+          let attempt = 0;
+          attempt < TRENDING_MORE_MAX_BATCHES && languages.length > 0;
+          attempt += 1
+        ) {
+          const result = await doFetchMore(periodId, {
+            languages,
+            exclude: [...exclude],
+            signal: controller.signal,
+          });
+          const done =
+            Array.isArray(result?.languages) && result.languages.length > 0
+              ? result.languages
+              : languages;
+          for (const language of done) {
+            const slug = String(language).toLowerCase();
+            if (slug && !fetched.includes(slug)) fetched.push(slug);
+          }
+          const items = Array.isArray(result?.items) ? result.items : [];
+          for (const item of items) {
+            const name = String(item?.fullName ?? '').toLowerCase();
+            if (!name || exclude.has(name)) continue;
+            exclude.add(name);
+            collected.push(item);
+          }
+          // An empty batch (all duplicates) moves straight on to the next languages.
+          const used = [...new Set([...knownLanguages, ...fetched])];
+          languages = result?.exhausted ? [] : nextTrendingLanguages(used);
+          if (collected.length > 0 || result?.exhausted || languages.length === 0) break;
+        }
+        return { items: collected, languages: fetched, exhausted: languages.length === 0 };
+      })
+      .then((result) => {
+        if (closed || moreInFlight.get(key) !== controller) return;
+        moreInFlight.delete(key);
+        state = appendMoreSucceeded(state, periodId, result);
+        draw();
+        if (result.items.length === 0 && result.exhausted) {
+          showStatus(`No more ${periodId} trending repositories to load.`, 'info');
+        }
+      })
+      .catch((err) => {
+        if (closed || moreInFlight.get(key) !== controller) return;
+        moreInFlight.delete(key);
+        const message =
+          err?.name === 'AbortError'
+            ? 'The request was cancelled.'
+            : err?.message || String(err);
+        state = appendMoreFailed(state, periodId, message);
+        showStatus(`Could not load more repositories: ${message}`, 'error');
+      });
+  }
+
+  function ensureTopicMore(action) {
+    if (closed || topicMore) return;
+    const slug = action.slug;
+    const pages = (Array.isArray(action.pages) ? action.pages : [])
+      .map((page) => Math.floor(Number(page)))
+      .filter((page) => Number.isFinite(page) && page > 1);
+    const topic = state.topic;
+    if (!topic?.active || topic.slug !== slug || !topic.loadingMore) return;
+    if (pages.length === 0) {
+      state = appendMoreTopicFailed(state, { slug, error: 'No more pages to load.' });
+      draw();
+      return;
+    }
+    const controller = new AbortController();
+    const request = { slug, controller };
+    topicMore = request;
+    const startingPages = topic.pagesFetched ?? 1;
+
+    Promise.resolve()
+      .then(async () => {
+        const items = [];
+        let pagesFetched = startingPages;
+        let exhausted = false;
+        for (const page of pages) {
+          const result = await doTopicFetch(slug, { signal: controller.signal, page });
+          items.push(...(Array.isArray(result?.items) ? result.items : []));
+          pagesFetched = Number.isFinite(Number(result?.page))
+            ? Math.floor(Number(result.page))
+            : page;
+          exhausted = Boolean(result?.exhausted);
+          if (exhausted) break;
+        }
+        return { items, pagesFetched, exhausted };
+      })
+      .then((result) => {
+        if (closed || topicMore !== request) return;
+        topicMore = null;
+        state = appendMoreTopicSucceeded(state, {
+          slug,
+          items: result.items,
+          pagesFetched: result.pagesFetched,
+          exhausted: result.exhausted,
+        });
+        draw();
+      })
+      .catch((err) => {
+        if (closed || topicMore !== request) return;
+        topicMore = null;
+        const message =
+          err?.name === 'AbortError'
+            ? 'The request was cancelled.'
+            : err?.message || String(err);
+        state = appendMoreTopicFailed(state, { slug, error: message });
+        showStatus(`Could not load more repositories for #${slug}: ${message}`, 'error');
       });
   }
 
@@ -262,7 +533,7 @@ export function runTui({
         /* ignore */
       }
       showStatus(
-        `The folder for ${entry.fullName} is missing. Download it again from Trending.`,
+        `The folder for ${entry.fullName} is missing. Press d or R in Catalogue.`,
         'error',
       );
       return;
@@ -434,15 +705,32 @@ export function runTui({
       shutdown();
       return;
     }
+    // Leaving or replacing the topic view cancels any lazy topic pages in flight.
+    if (topicMore && (!state.topic?.active || state.topic.slug !== topicMore.slug)) {
+      abortTopicMore();
+    }
     switch (action?.type) {
       case 'fetch':
         ensureData(action.period, action.force);
+        break;
+      case 'fetch-more':
+        ensureDataMore(action);
+        break;
+      case 'fetch-more-topic':
+        ensureTopicMore(action);
+        break;
+      case 'fetch-topic':
+        ensureTopic(action.slug, action.query ?? action.slug, Boolean(action.force));
         break;
       case 'open':
         handleOpen(action);
         break;
       case 'download':
-        handleDownload(action);
+      case 'add-repo':
+        handleDownload({ repo: action.repo });
+        break;
+      case 'notice':
+        showStatus(action.text, action.tone ?? 'info');
         break;
       case 'update':
         handleUpdate(action);
@@ -508,6 +796,23 @@ export function runTui({
       }
     }
     inFlight.clear();
+    for (const controller of moreInFlight.values()) {
+      try {
+        controller.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    moreInFlight.clear();
+    if (topicRequest) {
+      try {
+        topicRequest.controller.abort();
+      } catch {
+        /* ignore */
+      }
+      topicRequest = null;
+    }
+    abortTopicMore();
     try {
       manager.dispose();
     } catch {

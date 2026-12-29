@@ -2,7 +2,7 @@ import { runTui } from './app.js';
 import { fetchTrending, PERIODS } from './trending.js';
 import { resolveLibraryDir } from './library.js';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.0';
 
 export const HELP = `ghtrend — GitHub Trending explorer TUI
 
@@ -22,15 +22,20 @@ Options
 Tabs
   Tab / Shift+Tab   Cycle Trending -> Catalogue -> Downloads
   D (Shift+D)       Open the downloads queue from any tab
+  ?                 Open the help overlay for the current tab and every key
+  q, Ctrl+C         Quit (Ctrl+C also works inside dialogs)
 
 Trending
   ↑/k, ↓/j          Move between repositories
-  ←/h, →/l          Previous / next page (also PgUp/PgDn, p/n)
+  ←/h, →/l          Previous / next page (also PgUp/PgDn, p/n); moving past
+                    the loaded list retrieves more pages on demand
   Home/End, g/G     First / last repository
   1, 2, 3, t        Daily / Weekly / Monthly (t cycles)
   Enter             Open the URL in Zen's Little Zen mini browser
   d                 Download the selected repository (opens a confirmation)
-  r                 Refresh (bypasses the 5-minute in-memory cache)
+  s                 Search GitHub by topic tag (e.g. ai, cli, react)
+  r                 Refresh the current list (bypasses the 5-minute cache)
+  Esc               Leave a topic search and return to normal Trending
 
 Catalogue (downloaded packages, stored in ~/Projects/github)
   ↑/k, ↓/j          Move between packages
@@ -39,23 +44,31 @@ Catalogue (downloaded packages, stored in ~/Projects/github)
   x / Delete        Remove the package and its folder (opens a confirmation)
   t                 Edit tags
   b                 Open the repository page in Little Zen
+  /                 Filter by name, owner, language, #tag or description
+  s                 Cycle sort: Recent, Updated, Name, Stars, Language
+  a                 Add a repository by owner/repo or a GitHub URL
+  d / R             Re-download a package whose folder is missing
   r                 Reload the catalogue from disk
+  Esc               Clear an active filter first, then return to Trending
 
 Downloads (queue opened with Shift+D)
   ↑/k, ↓/j          Move between jobs
   x / Delete        Cancel the selected queued or running job
   Enter / o         Open the folder of a finished download
 
-Confirmation dialogs
-  ←/→ or h/l        Move the highlight between Yes and No
-  Enter             Activate the highlighted button
-  y / Y, n / N      Answer directly (confirm / cancel)
-  Esc               Cancel
-  Download dialogs start on Yes; Remove dialogs start on No.
+Help overlay
+  ? / q / Esc       Close help
+  ↑/↓, j/k          Scroll one line (PgUp/PgDn, h/l, space page)
+  g/G, Home/End     Jump to the top or end
 
-General
-  q, Ctrl+C         Quit (Ctrl+C also works inside dialogs)
-  Esc               Cancel a dialog; from another tab return to Trending
+Dialogs and text prompts
+  ←/→ or h/l        Move the highlight between Yes and No
+  Enter             Activate the highlighted button or submit input
+  y / Y, n / N      Answer a confirmation directly (confirm / cancel)
+  Backspace         Delete the last character in a text prompt
+  Ctrl+U            Clear a text prompt
+  Esc               Cancel / revert without changing anything
+  Download dialogs start on Yes; Remove dialogs start on No.
 
 Environment
   GHTREND_ZEN_PATH       Override the Zen Browser executable path
@@ -64,8 +77,8 @@ Environment
 
 Enter uses "zen.exe -url <url>"; Zen routes external links to its Little Zen
 window by default. Use --browser default to open links in your normal browser.
-Downloads need Git on PATH. Data comes from https://github.com/trending and is
-cached in memory for 5 minutes.
+Downloads need Git on PATH. Data comes from https://github.com/trending and
+https://github.com/topics, and is cached in memory for 5 minutes.
 `;
 
 /**

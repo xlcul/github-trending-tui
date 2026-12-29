@@ -9,6 +9,7 @@ import {
   openInDefaultBrowser,
   openUrl,
   openFolderInExplorer,
+  resolveExplorer,
 } from '../src/browser.js';
 
 function makeSpawn() {
@@ -231,14 +232,30 @@ test('openFolderInExplorer opens folders in the platform file manager', () => {
   let spawn = makeSpawn();
   let result = openFolderInExplorer(folder, {
     platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows' },
+    exists: () => true,
+    spawnImpl: spawn.spawnImpl,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(spawn.calls[0].command, 'C:\\Windows\\explorer.exe');
+  assert.deepEqual(spawn.calls[0].args, [folder]);
+  assert.equal(spawn.calls[0].options.detached, true);
+  assert.equal(spawn.calls[0].options.windowsHide, false, 'Explorer needs a visible window');
+  assert.equal(spawn.calls[0].options.shell, false);
+  assert.equal(spawn.unrefCalled, true);
+
+  // Without a usable SystemRoot it falls back to the PATH name, and paths
+  // are normalized to backslashes.
+  spawn = makeSpawn();
+  result = openFolderInExplorer('C:/Users/me/Projects/github/acme/widget', {
+    platform: 'win32',
+    env: {},
     exists: () => true,
     spawnImpl: spawn.spawnImpl,
   });
   assert.equal(result.ok, true);
   assert.equal(spawn.calls[0].command, 'explorer.exe');
   assert.deepEqual(spawn.calls[0].args, [folder]);
-  assert.equal(spawn.calls[0].options.detached, true);
-  assert.equal(spawn.unrefCalled, true);
 
   spawn = makeSpawn();
   openFolderInExplorer(folder, { platform: 'darwin', exists: () => true, spawnImpl: spawn.spawnImpl });
@@ -249,6 +266,30 @@ test('openFolderInExplorer opens folders in the platform file manager', () => {
   openFolderInExplorer(folder, { platform: 'linux', exists: () => true, spawnImpl: spawn.spawnImpl });
   assert.equal(spawn.calls[0].command, 'xdg-open');
   assert.deepEqual(spawn.calls[0].args, [folder]);
+});
+
+test('resolveExplorer uses the absolute explorer.exe under SystemRoot or windir', () => {
+  assert.equal(
+    resolveExplorer({
+      env: { SystemRoot: 'C:\\Windows', windir: 'D:\\Other' },
+      exists: () => true,
+    }),
+    'C:\\Windows\\explorer.exe',
+  );
+  // Falls through to windir/WINDIR when SystemRoot's copy is missing.
+  assert.equal(
+    resolveExplorer({
+      env: { SystemRoot: 'C:\\Missing', windir: 'D:\\Win', WINDIR: 'E:\\Win' },
+      exists: (candidate) => candidate === 'E:\\Win\\explorer.exe',
+    }),
+    'E:\\Win\\explorer.exe',
+  );
+  // No usable environment: fall back to the PATH-resolved name.
+  assert.equal(resolveExplorer({ env: {}, exists: () => true }), 'explorer.exe');
+  assert.equal(
+    resolveExplorer({ env: { SystemRoot: 'C:\\Missing' }, exists: () => false }),
+    'explorer.exe',
+  );
 });
 
 test('openFolderInExplorer reports a missing folder without spawning', () => {
