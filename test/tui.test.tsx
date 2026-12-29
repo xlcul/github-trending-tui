@@ -70,6 +70,7 @@ describe('OpenTUI prototype', () => {
           branch: 'main',
           localDir: '',
         })}
+        fetchRepoTopicsImpl={async () => ['ai-agents', 'terminal']}
       />,
       { width: 124, height: 34 },
     );
@@ -81,6 +82,8 @@ describe('OpenTUI prototype', () => {
       expect(frame).toContain('acme/horizon');
       expect(frame).toContain('acme/anvil');
       expect(frame).toContain('README · acme/horizon (github)');
+      expect(frame).toContain('#ai-agents');
+      expect(frame).toContain('#terminal');
       expect(frame).toContain('Horizon');
       expect(frame).toContain('[CI]');
       expect(frame).toContain('[MIT]');
@@ -229,6 +232,176 @@ describe('OpenTUI prototype', () => {
       await settle(session.renderOnce, 200);
       expect(fetchMoreCalls).toBe(1);
       expect(session.captureCharFrame()).toContain('acme/spark');
+    } finally {
+      session.renderer.destroy();
+      rmSync(tmpLib, { recursive: true, force: true });
+    }
+  });
+
+  it('cycles topic search sort modes (Rising -> Active -> All-Time) with t', async () => {
+    const tmpLib = mkdtempSync(path.join(os.tmpdir(), 'ghtrend-tui-topic-'));
+    const requestedSorts: string[] = [];
+    const session = await testRender(
+      <App
+        libraryDir={tmpLib}
+        imageProtocol="off"
+        fetchImpl={async () => ({ items: SAMPLE_REPOS, fetchedAt: Date.now() })}
+        fetchTopicImpl={async (slug, ctx) => {
+          const sort = ctx.sort || 'rising';
+          requestedSorts.push(sort);
+          return {
+            items: [
+              {
+                owner: 'topic-org',
+                name: `${slug}-${sort}`,
+                fullName: `topic-org/${slug}-${sort}`,
+                url: `https://github.com/topic-org/${slug}-${sort}`,
+                description: `Topic ${slug} sorted by ${sort}`,
+                language: 'TypeScript',
+                stars: 900,
+                periodStars: null,
+                periodWord: sort,
+              },
+            ],
+            fetchedAt: Date.now(),
+            page: 1,
+            exhausted: true,
+          };
+        }}
+        fetchReadmeImpl={async () => ({
+          content: '# Topic Repo',
+          source: 'github-api',
+          branch: 'main',
+          localDir: '',
+        })}
+      />,
+      { width: 120, height: 30 },
+    );
+
+    try {
+      await settle(session.renderOnce, 120);
+      // Open topic search prompt with /, type "ai", press Enter
+      session.mockInput.pressKey('/');
+      await settle(session.renderOnce, 60);
+      await session.mockInput.typeText('ai');
+      session.mockInput.pressEnter();
+      await settle(session.renderOnce, 200);
+
+      expect(requestedSorts).toEqual(['rising']);
+      const frame1 = session.captureCharFrame();
+      expect(frame1).toContain('#ai');
+      expect(frame1).toContain('Rising');
+      expect(frame1).toContain('Active');
+      expect(frame1).toContain('All-Time');
+      expect(frame1).toContain('topic-org/ai-rising');
+
+      // Press t -> Active
+      session.mockInput.pressKey('t');
+      await settle(session.renderOnce, 200);
+      expect(requestedSorts).toEqual(['rising', 'active']);
+      expect(session.captureCharFrame()).toContain('topic-org/ai-active');
+
+      // Press t -> All-Time (stars)
+      session.mockInput.pressKey('t');
+      await settle(session.renderOnce, 200);
+      expect(requestedSorts).toEqual(['rising', 'active', 'stars']);
+      expect(session.captureCharFrame()).toContain('topic-org/ai-stars');
+    } finally {
+      session.renderer.destroy();
+      rmSync(tmpLib, { recursive: true, force: true });
+    }
+  });
+
+  it('triggers load more on mouse wheel down when at the bottom of the list', async () => {
+    const tmpLib = mkdtempSync(path.join(os.tmpdir(), 'ghtrend-tui-wheel-'));
+    let fetchMoreCalls = 0;
+    const session = await testRender(
+      <App
+        libraryDir={tmpLib}
+        imageProtocol="off"
+        fetchImpl={async () => ({ items: SAMPLE_REPOS, fetchedAt: Date.now() })}
+        fetchMoreImpl={async () => {
+          fetchMoreCalls += 1;
+          return {
+            items: [
+              {
+                owner: 'acme',
+                name: 'wheel-loaded',
+                fullName: 'acme/wheel-loaded',
+                url: 'https://github.com/acme/wheel-loaded',
+                description: 'Loaded by mouse wheel at bottom.',
+                language: 'Rust',
+                stars: 2100,
+                periodStars: 120,
+                periodWord: 'today',
+              },
+            ],
+            languages: ['python'],
+            exhausted: true,
+          };
+        }}
+        fetchReadmeImpl={async () => ({
+          content: '# Readme',
+          source: 'github-api',
+          branch: 'main',
+          localDir: '',
+        })}
+      />,
+      { width: 120, height: 30 },
+    );
+
+    try {
+      await settle(session.renderOnce, 150);
+      // Scroll wheel down over the left list pane (x=15, y=10) when already at bottom
+      await session.mockMouse.scroll(15, 10, 'down');
+      await settle(session.renderOnce, 200);
+      expect(fetchMoreCalls).toBe(1);
+      expect(session.captureCharFrame()).toContain('acme/wheel-loaded');
+    } finally {
+      session.renderer.destroy();
+      rmSync(tmpLib, { recursive: true, force: true });
+    }
+  });
+
+  it('stars repos with s without downloading and shows them in Catalogue -> Starred', async () => {
+    const tmpLib = mkdtempSync(path.join(os.tmpdir(), 'ghtrend-tui-star-'));
+    const session = await testRender(
+      <App
+        libraryDir={tmpLib}
+        imageProtocol="off"
+        fetchImpl={async () => ({ items: SAMPLE_REPOS, fetchedAt: Date.now() })}
+        fetchReadmeImpl={async () => ({
+          content: '# Awesome List',
+          source: 'github-api',
+          branch: 'main',
+          localDir: '',
+        })}
+        fetchRepoTopicsImpl={async () => ['awesome-list']}
+      />,
+      { width: 124, height: 32 },
+    );
+
+    try {
+      await settle(session.renderOnce, 250);
+      // Press s to star acme/horizon without cloning
+      session.mockInput.pressKey('s');
+      await settle(session.renderOnce, 120);
+      expect(session.captureCharFrame()).toContain('★ Starred');
+
+      // Switch to Catalogue tab (Tab) -> Downloaded (0), Starred (1)
+      session.mockInput.pressTab();
+      await settle(session.renderOnce, 100);
+      const catDownloaded = session.captureCharFrame();
+      expect(catDownloaded).toContain('Downloaded (0)');
+      expect(catDownloaded).toContain('★ Starred (1)');
+
+      // Press 2 to view Starred list
+      session.mockInput.pressKey('2');
+      await settle(session.renderOnce, 120);
+      const catStarred = session.captureCharFrame();
+      expect(catStarred).toContain('★ STARRED · 1');
+      expect(catStarred).toContain('acme/horizon');
+      expect(catStarred).toContain('★ starred');
     } finally {
       session.renderer.destroy();
       rmSync(tmpLib, { recursive: true, force: true });

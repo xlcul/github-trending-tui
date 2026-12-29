@@ -2,12 +2,15 @@ import React, { useEffect, useRef } from 'react';
 import path from 'node:path';
 import type { ScrollBoxRenderable } from '@opentui/core';
 import { isJobRunning } from '../downloads.js';
+import { isStarredOnly } from '../state.js';
 import { THEME, SPINNER_FRAMES, formatCompactCount } from './theme.ts';
 
 export interface RepoListProps {
   view: string;
   focused: boolean;
   hasSplitRight: boolean;
+  clonedIds?: Set<string>;
+  starredIds?: Set<string>;
   // Trending / Topic
   trendingItems: any[];
   trendingSelected: number;
@@ -15,8 +18,9 @@ export interface RepoListProps {
   trendingLoadingMore: boolean;
   trendingError: string | null;
   trendingExhausted: boolean;
-  topic: { active?: boolean; slug?: string } | null;
+  topic: { active?: boolean; slug?: string; sort?: string } | null;
   // Catalogue
+  catalogueTab?: 'downloaded' | 'starred';
   catalogueTotal: number;
   catalogueItems: any[];
   catalogueSelected: number;
@@ -38,6 +42,8 @@ export function RepoList({
   view,
   focused,
   hasSplitRight,
+  clonedIds,
+  starredIds,
   trendingItems,
   trendingSelected,
   trendingLoading,
@@ -45,6 +51,7 @@ export function RepoList({
   trendingError,
   trendingExhausted,
   topic,
+  catalogueTab = 'downloaded',
   catalogueTotal,
   catalogueItems,
   catalogueSelected,
@@ -70,16 +77,29 @@ export function RepoList({
         ? catalogueSelected
         : downloadsSelected;
 
+  const listLength =
+    view === 'trending'
+      ? trendingItems.length
+      : view === 'catalogue'
+        ? catalogueItems.length
+        : jobs.length;
+
+  // Defer scrollChildIntoView by one tick so newly appended items are laid out first.
   useEffect(() => {
     const sb = scrollRef.current;
     if (!sb || activeIndex < 0) return;
     const childId = `list-item-${view}-${activeIndex}`;
-    try {
-      (sb as any).scrollChildIntoView?.(childId);
-    } catch {
-      /* ignore */
-    }
-  }, [activeIndex, view]);
+    const scrollNow = () => {
+      try {
+        (sb as any).scrollChildIntoView?.(childId);
+      } catch {
+        /* ignore */
+      }
+    };
+    scrollNow();
+    const timer = setTimeout(scrollNow, 24);
+    return () => clearTimeout(timer);
+  }, [activeIndex, listLength, view]);
 
   const handleRowClick = (index: number) => {
     onFocus();
@@ -95,7 +115,9 @@ export function RepoList({
 
   const sectionLabel =
     view === 'catalogue'
-      ? `CATALOGUE · ${catalogueItems.length}`
+      ? catalogueTab === 'starred'
+        ? `★ STARRED · ${catalogueItems.length}`
+        : `DOWNLOADED · ${catalogueItems.length}`
       : view === 'downloads'
         ? `DOWNLOAD QUEUE · ${jobs.length}`
         : topic?.active
@@ -144,6 +166,9 @@ export function RepoList({
             const selected = index === trendingSelected;
             const owner = repo.owner || String(repo.fullName ?? '').split('/')[0] || '';
             const name = repo.name || String(repo.fullName ?? '').split('/')[1] || repo.fullName;
+            const key = String(repo.fullName ?? '').toLowerCase();
+            const isCloned = clonedIds?.has(key) ?? false;
+            const isStarred = starredIds?.has(key) ?? false;
 
             return (
               <box
@@ -167,6 +192,8 @@ export function RepoList({
                     <strong fg={selected ? THEME.text : THEME.textSoft}>{name}</strong>
                   </text>
                   <box flexDirection="row" gap={1} flexShrink={0}>
+                    {isStarred && <text fg={THEME.yellow}>★</text>}
+                    {isCloned && <text fg={THEME.green}>✓</text>}
                     {repo.stars != null && (
                       <text fg={THEME.yellow}>★ {formatCompactCount(repo.stars)}</text>
                     )}
@@ -196,6 +223,8 @@ export function RepoList({
                     {repo.forks != null && (
                       <text fg={THEME.subtle}>⑂ {formatCompactCount(repo.forks)}</text>
                     )}
+                    {isStarred && <text fg={THEME.yellow}>starred</text>}
+                    {isCloned && <text fg={THEME.green}>cloned</text>}
                   </box>
                   {selected && (
                     <text fg={THEME.blue}>
@@ -231,12 +260,18 @@ export function RepoList({
         return (
           <box flexDirection="column" padding={2} gap={1}>
             <text fg={THEME.text}>
-              <strong>No downloaded repositories yet</strong>
+              <strong>
+                {catalogueTab === 'starred'
+                  ? 'No starred repositories yet'
+                  : 'No downloaded repositories yet'}
+              </strong>
             </text>
             <text fg={THEME.muted}>
-              Press d on a Trending repo to clone it, or a to add owner/repo.
+              {catalogueTab === 'starred'
+                ? 'Press s on any Trending repository to bookmark it without cloning (great for awesome lists).'
+                : 'Press d on a Trending repo to clone it, or a to add owner/repo.'}
             </text>
-            <text fg={THEME.blue}>{libraryDir}</text>
+            {catalogueTab !== 'starred' && <text fg={THEME.blue}>{libraryDir}</text>}
           </box>
         );
       }
@@ -245,9 +280,21 @@ export function RepoList({
         return (
           <box flexDirection="column" padding={2} gap={1}>
             <text fg={THEME.text}>
-              <strong>No packages match &quot;{catalogueQuery}&quot;</strong>
+              <strong>
+                {catalogueQuery
+                  ? `No packages match "${catalogueQuery}"`
+                  : catalogueTab === 'starred'
+                    ? 'No starred repositories yet'
+                    : 'No downloaded repositories yet'}
+              </strong>
             </text>
-            <text fg={THEME.muted}>Press Esc to clear the filter, or / to edit it.</text>
+            <text fg={THEME.muted}>
+              {catalogueQuery
+                ? 'Press Esc to clear the filter, or / to edit it.'
+                : catalogueTab === 'starred'
+                  ? 'Press s on any repo in Trending to star it, or press 1 for Downloaded.'
+                  : 'Press d on a repo to clone it, or press 2 for ★ Starred.'}
+            </text>
           </box>
         );
       }
@@ -256,6 +303,7 @@ export function RepoList({
         <box flexDirection="column" width="100%" gap={1} paddingY={1} paddingX={1}>
           {catalogueItems.map((entry, index) => {
             const selected = index === catalogueSelected;
+            const starredOnly = isStarredOnly(entry);
             const folder = path.join(libraryDir, entry.owner, entry.name);
             const hasTags = Array.isArray(entry.tags) && entry.tags.length > 0;
 
@@ -267,27 +315,32 @@ export function RepoList({
                 paddingX={1}
                 backgroundColor={selected ? THEME.selectedBg : undefined}
                 border={selected ? ['left'] : undefined}
-                borderColor={selected ? THEME.purple : undefined}
+                borderColor={selected ? (starredOnly ? THEME.yellow : THEME.purple) : undefined}
                 onMouseDown={() => handleRowClick(index)}
               >
                 <box flexDirection="row" justifyContent="space-between" width="100%" gap={1}>
                   <text fg={THEME.text}>
-                    <span fg={selected ? THEME.purple : THEME.subtle}>
+                    <span fg={selected ? (starredOnly ? THEME.yellow : THEME.purple) : THEME.subtle}>
                       {String(index + 1).padStart(2, ' ')}{' '}
                     </span>
                     <span fg={THEME.subtle}>{entry.owner}/</span>
                     <strong fg={selected ? THEME.text : THEME.textSoft}>{entry.name}</strong>
                   </text>
                   <box flexDirection="row" gap={1} flexShrink={0}>
+                    {entry.starred && !starredOnly && <text fg={THEME.yellow}>★</text>}
                     {entry.stars != null && (
                       <text fg={THEME.yellow}>★ {formatCompactCount(entry.stars)}</text>
                     )}
                     {entry.language && <text fg={THEME.muted}>● {entry.language}</text>}
-                    {entry.available === false && (
+                    {starredOnly ? (
+                      <box paddingX={1} backgroundColor={THEME.surfaceAlt}>
+                        <text fg={THEME.yellow}>★ starred</text>
+                      </box>
+                    ) : entry.available === false ? (
                       <box paddingX={1} backgroundColor={THEME.redSoft}>
                         <text fg={THEME.red}>missing</text>
                       </box>
-                    )}
+                    ) : null}
                   </box>
                 </box>
 
@@ -300,7 +353,13 @@ export function RepoList({
                 </box>
 
                 <box paddingLeft={3}>
-                  <text fg={entry.available === false ? THEME.red : THEME.subtle}>{folder}</text>
+                  {starredOnly ? (
+                    <text fg={THEME.blue}>
+                      <a href={entry.url}>{entry.url}</a>
+                    </text>
+                  ) : (
+                    <text fg={entry.available === false ? THEME.red : THEME.subtle}>{folder}</text>
+                  )}
                 </box>
               </box>
             );
@@ -432,7 +491,11 @@ export function RepoList({
           <span fg={focused ? THEME.green : THEME.subtle}>● </span>
           <strong>{sectionLabel}</strong>
         </text>
-        <text fg={THEME.subtle}>{focused ? 'focused' : 'click / space'}</text>
+        {view === 'trending' && trendingLoadingMore ? (
+          <text fg={THEME.blue}>{spinner} loading more…</text>
+        ) : (
+          <text fg={THEME.subtle}>{focused ? 'focused' : 'click / space'}</text>
+        )}
       </box>
 
       <scrollbox
@@ -441,6 +504,27 @@ export function RepoList({
         width="100%"
         scrollY
         viewportCulling
+        onMouseScroll={(event: any) => {
+          if (event?.scroll?.direction !== 'down') return;
+          if (
+            view !== 'trending' ||
+            trendingItems.length === 0 ||
+            trendingLoading ||
+            trendingLoadingMore ||
+            trendingExhausted
+          ) {
+            return;
+          }
+          const sb = scrollRef.current as any;
+          if (!sb) return;
+          const viewportHeight = Number(sb.viewport?.height ?? sb.height ?? 0);
+          const scrollHeight = Number(sb.scrollHeight ?? 0);
+          const scrollTop = Number(sb.scrollTop ?? 0);
+          const maxScroll = Math.max(0, scrollHeight - viewportHeight);
+          if (maxScroll === 0 || scrollTop >= maxScroll - 2) {
+            onLoadMore();
+          }
+        }}
       >
         {renderBody()}
       </scrollbox>

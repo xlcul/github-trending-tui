@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import type { KeyEvent } from '@opentui/core';
+import type { KeyEvent, ScrollBoxRenderable } from '@opentui/core';
 import {
   useKeyboard,
   useRenderer,
@@ -12,16 +12,20 @@ import {
   fetchTrending,
   fetchTrendingMore,
   fetchTopic,
+  fetchRepoTopics,
   nextTrendingLanguages,
   TRENDING_MORE_MAX_BATCHES,
   PERIOD_META,
+  DEFAULT_TOPIC_SORT,
 } from '../trending.js';
+import { normalizeTags } from '../tags.js';
 import { openUrl, openFolderInExplorer } from '../browser.js';
 import {
   resolveLibraryDir,
   listCatalogue,
   makeCatalogueEntry,
   addCatalogueEntry,
+  toggleStarredRepo,
   touchCatalogueEntry,
   updateCatalogueEntry,
   removePackage,
@@ -37,6 +41,7 @@ import {
   topicFetchStarted,
   topicFetchSucceeded,
   topicFetchFailed,
+  appendMoreStarted,
   appendMoreSucceeded,
   appendMoreFailed,
   appendMoreCancelled,
@@ -48,6 +53,7 @@ import {
   setCatalogue,
   setJobs,
   visibleCatalogue,
+  isDownloadedEntry,
   PAGE_SIZE,
   STATUS_TTL_MS,
 } from '../state.js';
@@ -80,13 +86,21 @@ export interface AppProps {
     since: string,
     ctx: { languages: string[]; exclude: string[]; signal: AbortSignal },
   ) => Promise<any>;
-  fetchTopicImpl?: (slug: string, ctx: { signal: AbortSignal; page?: number }) => Promise<any>;
+  fetchTopicImpl?: (
+    slug: string,
+    ctx: { signal: AbortSignal; page?: number; sort?: string },
+  ) => Promise<any>;
   fetchReadmeImpl?: (opts: {
     owner: string;
     repo: string;
     localDir?: string;
     signal?: AbortSignal;
   }) => Promise<any>;
+  fetchRepoTopicsImpl?: (opts: {
+    owner: string;
+    repo: string;
+    signal?: AbortSignal;
+  }) => Promise<string[]>;
   openUrlImpl?: typeof openUrl;
   openFolderImpl?: typeof openFolderInExplorer;
   spawnImpl?: any;
@@ -139,6 +153,7 @@ export function App({
   fetchMoreImpl,
   fetchTopicImpl,
   fetchReadmeImpl,
+  fetchRepoTopicsImpl,
   openUrlImpl = openUrl,
   openFolderImpl = openFolderInExplorer,
   spawnImpl,
@@ -152,6 +167,18 @@ export function App({
     [libraryDir],
   );
 
+  const prefsPath = useMemo(() => path.join(libraryRoot, '.ghtrend-prefs.json'), [libraryRoot]);
+
+  const savedPrefs = useMemo(() => {
+    try {
+      if (!existsSync(prefsPath)) return {};
+      const parsed = JSON.parse(readFileSync(prefsPath, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }, [prefsPath]);
+
   const [state, setState] = useState<any>(() => {
     let initialCatalogue: any[] = [];
     try {
@@ -164,6 +191,7 @@ export function App({
       browser,
       libraryDir: libraryRoot,
       catalogue: initialCatalogue,
+      catalogueSort: typeof savedPrefs.catalogueSort === 'string' ? savedPrefs.catalogueSort : undefined,
     });
   });
 
@@ -172,19 +200,49 @@ export function App({
 
   const [previewMode, setPreviewMode] = useState<PreviewMode>('auto');
   const [focusPane, setFocusPane] = useState<FocusPane>('list');
-  const [imageProtocol, setImageProtocol] = useState<ImageProtocolSetting>(initialImageProtocol);
+  const [imageProtocol, setImageProtocol] = useState<ImageProtocolSetting>(() => {
+    if (initialImageProtocol !== 'auto') return initialImageProtocol;
+    if (
+      typeof savedPrefs.imageProtocol === 'string' &&
+      ['auto', 'kitty', 'sixel', 'blocks', 'off'].includes(savedPrefs.imageProtocol)
+    ) {
+      return savedPrefs.imageProtocol as ImageProtocolSetting;
+    }
+    return initialImageProtocol;
+  });
   const [spinnerFrame, setSpinnerFrame] = useState(0);
   const [readme, setReadme] = useState<ReadmeState>(EMPTY_README);
 
+  const readmeScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const syntaxStyle = useMemo(() => createMarkdownSyntaxStyle(renderer), [renderer]);
   const readmeCacheRef = useRef(createReadmeCache({ maxEntries: 25 }));
+
+  const savePrefs = useCallback(
+    (patch: Record<string, any>) => {
+      try {
+        if (!existsSync(libraryRoot)) mkdirSync(libraryRoot, { recursive: true });
+        let current: Record<string, any> = {};
+        if (existsSync(prefsPath)) {
+          try {
+            current = JSON.parse(readFileSync(prefsPath, 'utf8')) || {};
+          } catch {
+            current = {};
+          }
+        }
+        writeFileSync(prefsPath, JSON.stringify({ ...current, ...patch }, null, 2), 'utf8');
+      } catch {
+        /* ignore persistence failures */
+      }
+    },
+    [libraryRoot, prefsPath],
+  );
 
   const closedRef = useRef(false);
   const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightRef = useRef(new Map<string, AbortController>());
   const moreInFlightRef = useRef(new Map<string, AbortController>());
-  const topicRequestRef = useRef<{ slug: string; controller: AbortController } | null>(null);
-  const topicMoreRef = useRef<{ slug: string; controller: AbortController } | null>(null);
+  const topicRequestRef = useRef<{ slug: string; sort: string; controller: AbortController } | null>(null);
+  const topicMoreRef = useRef<{ slug: string; sort: string; controller: AbortController } | null>(null);
 
   const doFetch = useCallback(
     (since: string, ctx: { signal: AbortSignal }) =>
@@ -206,10 +264,15 @@ export function App({
   );
 
   const doTopicFetch = useCallback(
-    (slug: string, ctx: { signal: AbortSignal; page?: number }) =>
+    (slug: string, ctx: { signal: AbortSignal; page?: number; sort?: string }) =>
       fetchTopicImpl
         ? fetchTopicImpl(slug, ctx)
-        : fetchTopic({ tag: slug, page: ctx.page ?? 1, signal: ctx.signal }),
+        : fetchTopic({
+            tag: slug,
+            page: ctx.page ?? 1,
+            sort: ctx.sort ?? DEFAULT_TOPIC_SORT,
+            signal: ctx.signal,
+          }),
     [fetchTopicImpl],
   );
 
@@ -218,6 +281,15 @@ export function App({
       fetchReadmeImpl ? fetchReadmeImpl(opts) : fetchReadme(opts),
     [fetchReadmeImpl],
   );
+
+  const doFetchRepoTopics = useCallback(
+    (opts: { owner: string; repo: string; signal?: AbortSignal }) =>
+      fetchRepoTopicsImpl ? fetchRepoTopicsImpl(opts) : fetchRepoTopics(opts),
+    [fetchRepoTopicsImpl],
+  );
+
+  const topicsCacheRef = useRef(new Map<string, string[]>());
+  const [selectedTopics, setSelectedTopics] = useState<string[]>([]);
 
   const updateState = useCallback((updater: (prev: any) => any) => {
     setState((prev: any) => {
@@ -298,9 +370,34 @@ export function App({
         if (job.status === 'done') {
           if (job.kind === 'download') {
             try {
-              const entry = makeCatalogueEntry(job.repo, { now: job.finishedAt ?? Date.now() });
+              const key = `${job.repo.owner}/${job.repo.name}`.toLowerCase();
+              const cachedTopics = topicsCacheRef.current.get(key);
+              const enrichedRepo =
+                Array.isArray(job.repo.topics) && job.repo.topics.length > 0
+                  ? job.repo
+                  : cachedTopics?.length
+                    ? { ...job.repo, topics: cachedTopics }
+                    : job.repo;
+              const entry = makeCatalogueEntry(enrichedRepo, { now: job.finishedAt ?? Date.now() });
               updateState((prev) => setCatalogue(prev, addCatalogueEntry(libraryRoot, entry)));
               showStatus(`Downloaded ${job.fullName} into ${libraryRoot}`, 'success');
+
+              // If GitHub About topics weren't fetched yet, pull them in the background and merge into tags.
+              if (!enrichedRepo.topics?.length) {
+                Promise.resolve()
+                  .then(() => doFetchRepoTopics({ owner: job.repo.owner, repo: job.repo.name }))
+                  .then((topics) => {
+                    if (closedRef.current || !Array.isArray(topics) || topics.length === 0) return;
+                    topicsCacheRef.current.set(key, topics);
+                    const mergedTags = normalizeTags([...(entry.tags ?? []), ...topics]);
+                    updateState((prev) =>
+                      setCatalogue(prev, updateCatalogueEntry(libraryRoot, entry.id, { tags: mergedTags })),
+                    );
+                  })
+                  .catch(() => {
+                    /* non-fatal */
+                  });
+              }
             } catch (err: any) {
               showStatus(`Downloaded ${job.fullName}, catalogue save failed: ${err?.message || err}`, 'error');
             }
@@ -394,10 +491,19 @@ export function App({
   );
 
   const ensureTopic = useCallback(
-    (slug: string, query = slug, force = false) => {
+    (slug: string, query = slug, force = false, sort?: string) => {
       if (closedRef.current || !slug) return;
       const current = stateRef.current.topic;
-      if (!force && current?.active && current.slug === slug && isCacheFresh(current)) return;
+      const targetSort = sort || current?.sort || DEFAULT_TOPIC_SORT;
+      if (
+        !force &&
+        current?.active &&
+        current.slug === slug &&
+        (current.sort || DEFAULT_TOPIC_SORT) === targetSort &&
+        isCacheFresh(current)
+      ) {
+        return;
+      }
 
       if (topicRequestRef.current) {
         try {
@@ -409,19 +515,20 @@ export function App({
       }
       abortTopicMore();
 
-      updateState((prev) => topicFetchStarted(prev, { slug, query }));
+      updateState((prev) => topicFetchStarted(prev, { slug, query, sort: targetSort }));
       const controller = new AbortController();
-      const request = { slug, controller };
+      const request = { slug, sort: targetSort, controller };
       topicRequestRef.current = request;
 
       Promise.resolve()
-        .then(() => doTopicFetch(slug, { signal: controller.signal }))
+        .then(() => doTopicFetch(slug, { signal: controller.signal, sort: targetSort }))
         .then((result) => {
           if (closedRef.current || topicRequestRef.current !== request) return;
           topicRequestRef.current = null;
           updateState((prev) =>
             topicFetchSucceeded(prev, {
               slug,
+              sort: targetSort,
               items: result?.items ?? [],
               fetchedAt: result?.fetchedAt ?? Date.now(),
               pagesFetched: result?.page ?? 1,
@@ -503,8 +610,13 @@ export function App({
           if (closedRef.current || moreInFlightRef.current.get(key) !== controller) return;
           moreInFlightRef.current.delete(key);
           updateState((prev) => appendMoreSucceeded(prev, periodId, result));
-          if (result.items.length === 0 && result.exhausted) {
-            showStatus(`No more ${periodId} trending repositories to load.`, 'info');
+          if (result.items.length === 0) {
+            showStatus(
+              result.exhausted
+                ? `No more ${periodId} trending repositories to load.`
+                : 'No new repositories in this batch — press ↓ again to try more languages.',
+              'info',
+            );
           }
         })
         .catch((err) => {
@@ -523,6 +635,7 @@ export function App({
     (action: any) => {
       if (closedRef.current || topicMoreRef.current) return;
       const slug = action.slug;
+      const sort = action.sort || stateRef.current.topic?.sort || DEFAULT_TOPIC_SORT;
       const pages = (Array.isArray(action.pages) ? action.pages : [])
         .map((p: any) => Math.floor(Number(p)))
         .filter((p: number) => Number.isFinite(p) && p > 1);
@@ -534,7 +647,7 @@ export function App({
       }
 
       const controller = new AbortController();
-      const request = { slug, controller };
+      const request = { slug, sort, controller };
       topicMoreRef.current = request;
       const startingPages = topic.pagesFetched ?? 1;
 
@@ -544,7 +657,7 @@ export function App({
           let pagesFetched = startingPages;
           let exhausted = false;
           for (const page of pages) {
-            const result = await doTopicFetch(slug, { signal: controller.signal, page });
+            const result = await doTopicFetch(slug, { signal: controller.signal, page, sort });
             items.push(...(Array.isArray(result?.items) ? result.items : []));
             pagesFetched = Number.isFinite(Number(result?.page))
               ? Math.floor(Number(result.page))
@@ -565,6 +678,9 @@ export function App({
               exhausted: result.exhausted,
             }),
           );
+          if (result.items.length === 0 && result.exhausted) {
+            showStatus(`No more #${slug} repositories to load.`, 'info');
+          }
         })
         .catch((err) => {
           if (closedRef.current || topicMoreRef.current !== request) return;
@@ -706,6 +822,61 @@ export function App({
     };
   }, [showPreview, selectedRepo?.owner, selectedRepo?.name, libraryRoot, doFetchReadme]);
 
+  // Load GitHub About topics for the selected repo (for hero pills & automatic download tagging).
+  useEffect(() => {
+    if (!selectedRepo?.owner || !selectedRepo?.name) {
+      setSelectedTopics([]);
+      return;
+    }
+    const key = `${selectedRepo.owner}/${selectedRepo.name}`.toLowerCase();
+    const inlineTopics = Array.isArray(selectedRepo.topics) && selectedRepo.topics.length > 0
+      ? selectedRepo.topics
+      : Array.isArray(selectedRepo.tags) && selectedRepo.tags.length > 0
+        ? selectedRepo.tags
+        : null;
+    if (inlineTopics) {
+      topicsCacheRef.current.set(key, inlineTopics);
+      setSelectedTopics(inlineTopics);
+      return;
+    }
+    const cached = topicsCacheRef.current.get(key);
+    if (cached) {
+      setSelectedTopics(cached);
+      return;
+    }
+    if (!showPreview) {
+      setSelectedTopics([]);
+      return;
+    }
+
+    setSelectedTopics([]);
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      Promise.resolve()
+        .then(() =>
+          doFetchRepoTopics({
+            owner: selectedRepo.owner,
+            repo: selectedRepo.name,
+            signal: controller.signal,
+          }),
+        )
+        .then((topics) => {
+          if (controller.signal.aborted || closedRef.current) return;
+          const list = Array.isArray(topics) ? topics : [];
+          topicsCacheRef.current.set(key, list);
+          setSelectedTopics(list);
+        })
+        .catch(() => {
+          /* ignore */
+        });
+    }, 200);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [showPreview, selectedRepo?.owner, selectedRepo?.name, selectedRepo?.topics, selectedRepo?.tags, doFetchRepoTopics]);
+
   // Unified spinner timer (fixes legacy bug: covers cache, topic, loadingMore, readme, and jobs)
   const anySpinning =
     Object.values(state.cache ?? {}).some((e: any) => e?.loading || e?.loadingMore) ||
@@ -762,6 +933,62 @@ export function App({
     }
   }, [renderer, selectedRepo?.url, showStatus]);
 
+  const handleCopyClone = useCallback(() => {
+    const url = selectedRepo?.url;
+    if (!url) return;
+    const cmd = `git clone ${url.replace(/\/+$/, '')}.git`;
+    try {
+      const ok = renderer.copyToClipboardOSC52(cmd);
+      showStatus(
+        ok ? `Copied: ${cmd}` : cmd,
+        ok ? 'success' : 'info',
+      );
+    } catch {
+      showStatus(cmd, 'info');
+    }
+  }, [renderer, selectedRepo?.url, showStatus]);
+
+  const triggerLoadMore = useCallback(() => {
+    const curr = stateRef.current;
+    if (curr.view !== 'trending') return;
+    if (curr.topic?.active) {
+      const t = curr.topic;
+      if (t.loadingMore || t.exhausted || t.loading) return;
+      const startPage = Math.max(1, Number(t.pagesFetched) || 1) + 1;
+      const sort = t.sort || DEFAULT_TOPIC_SORT;
+      const targetIndex = Array.isArray(t.items) ? t.items.length : 0;
+      const next = {
+        ...curr,
+        selected: targetIndex,
+        topic: { ...t, loadingMore: true, moreError: null },
+      };
+      stateRef.current = next;
+      setState(next);
+      ensureTopicMore({
+        type: 'fetch-more-topic',
+        slug: t.slug,
+        query: t.query || t.slug,
+        sort,
+        pages: [startPage, startPage + 1],
+      });
+      return;
+    }
+
+    const entry = curr.cache?.[curr.period];
+    if (!entry || entry.loadingMore || entry.exhausted || entry.loading) return;
+    const languages = nextTrendingLanguages(entry.languagesFetched ?? []);
+    if (languages.length === 0) {
+      showStatus(`No more ${curr.period} trending repositories to load.`, 'info');
+      return;
+    }
+    const targetIndex = Array.isArray(entry.items) ? entry.items.length : 0;
+    const started = appendMoreStarted(curr, curr.period);
+    const next = { ...started, selected: targetIndex };
+    stateRef.current = next;
+    setState(next);
+    ensureDataMore({ type: 'fetch-more', period: curr.period, languages });
+  }, [ensureDataMore, ensureTopicMore, showStatus]);
+
   const handleDownload = useCallback(
     (repo: any) => {
       const dest = repoDir(libraryRoot, repo.owner, repo.name);
@@ -816,6 +1043,54 @@ export function App({
     }
   }, [onQuit, renderer]);
 
+  const handleToggleStar = useCallback(
+    (repo: any) => {
+      if (!repo?.owner || !repo?.name) return;
+      try {
+        const key = `${repo.owner}/${repo.name}`.toLowerCase();
+        const cachedTopics = topicsCacheRef.current.get(key);
+        const enrichedRepo =
+          Array.isArray(repo.topics) && repo.topics.length > 0
+            ? repo
+            : cachedTopics?.length
+              ? { ...repo, topics: cachedTopics }
+              : repo;
+        const result = toggleStarredRepo(libraryRoot, enrichedRepo);
+        updateState((prev) => setCatalogue(prev, result.entries));
+        if (result.starred) {
+          showStatus(`★ Starred ${repo.fullName} (saved to Catalogue → Starred)`, 'success');
+          if (!enrichedRepo.topics?.length && result.entry) {
+            const entryId = result.entry.id;
+            const baseTags = result.entry.tags ?? [];
+            Promise.resolve()
+              .then(() => doFetchRepoTopics({ owner: repo.owner, repo: repo.name }))
+              .then((topics) => {
+                if (closedRef.current || !Array.isArray(topics) || topics.length === 0) return;
+                topicsCacheRef.current.set(key, topics);
+                const mergedTags = normalizeTags([...baseTags, ...topics]);
+                updateState((prev) =>
+                  setCatalogue(prev, updateCatalogueEntry(libraryRoot, entryId, { tags: mergedTags })),
+                );
+              })
+              .catch(() => {
+                /* non-fatal */
+              });
+          }
+        } else {
+          showStatus(
+            result.keptClone
+              ? `Unstarred ${repo.fullName} (kept local clone).`
+              : `Removed star from ${repo.fullName}.`,
+            'info',
+          );
+        }
+      } catch (err: any) {
+        showStatus(`Could not star ${repo.fullName}: ${err?.message || err}`, 'error');
+      }
+    },
+    [doFetchRepoTopics, libraryRoot, showStatus, updateState],
+  );
+
   const runAction = useCallback(
     (action: any) => {
       if (!action) return;
@@ -840,10 +1115,13 @@ export function App({
           ensureTopicMore(action);
           break;
         case 'fetch-topic':
-          ensureTopic(action.slug, action.query ?? action.slug, Boolean(action.force));
+          ensureTopic(action.slug, action.query ?? action.slug, Boolean(action.force), action.sort);
           break;
         case 'open':
           handleOpenUrl(action.url, action.fullName);
+          break;
+        case 'toggle-star':
+          handleToggleStar(action.repo);
           break;
         case 'download':
         case 'add-repo':
@@ -866,6 +1144,33 @@ export function App({
           }
           updateState((prev) => setJobs(prev, managerRef.current!.list()));
           showStatus(`Updating ${entry.fullName}…`, 'info');
+          break;
+        }
+        case 'update-all': {
+          const targets = Array.isArray(action.entries) ? action.entries : [];
+          let queued = 0;
+          let skipped = 0;
+          for (const entry of targets) {
+            const dest = repoDir(libraryRoot, entry.owner, entry.name);
+            if (!existsSync(dest)) {
+              skipped += 1;
+              continue;
+            }
+            const result = managerRef.current!.enqueue({ repo: entry, kind: 'update' });
+            if (result.ok) queued += 1;
+            else skipped += 1;
+          }
+          updateState((prev) => setJobs(prev, managerRef.current!.list()));
+          if (queued > 0) {
+            showStatus(
+              `Queued updates for ${queued} ${queued === 1 ? 'repository' : 'repositories'}${
+                skipped > 0 ? ` (${skipped} skipped)` : ''
+              } — Shift+D for queue.`,
+              'info',
+            );
+          } else {
+            showStatus('No downloaded repositories could be queued for update.', 'info');
+          }
           break;
         }
         case 'remove': {
@@ -934,6 +1239,7 @@ export function App({
       handleCancelJob,
       handleDownload,
       handleOpenUrl,
+      handleToggleStar,
       libraryRoot,
       openFolderImpl,
       quitApp,
@@ -944,12 +1250,16 @@ export function App({
 
   const dispatchKey = useCallback(
     (str: string, key: Record<string, any>) => {
+      const prevSort = stateRef.current.catalogueSort;
       const result = handleKey(stateRef.current, str, key);
       stateRef.current = result.state;
       setState(result.state);
+      if (result.state.catalogueSort !== prevSort) {
+        savePrefs({ catalogueSort: result.state.catalogueSort });
+      }
       runAction(result.action);
     },
-    [runAction],
+    [runAction, savePrefs],
   );
 
   const cyclePreviewMode = useCallback(() => {
@@ -968,10 +1278,11 @@ export function App({
     setImageProtocol((curr) => {
       const idx = IMAGE_PROTOCOL_CYCLE.indexOf(curr);
       const next = IMAGE_PROTOCOL_CYCLE[(idx + 1) % IMAGE_PROTOCOL_CYCLE.length];
+      savePrefs({ imageProtocol: next });
       showStatus(`Image rendering: ${next}`, 'info');
       return next;
     });
-  }, [showStatus]);
+  }, [savePrefs, showStatus]);
 
   // Global keyboard handler
   const isTextPromptOpen = Boolean(
@@ -1022,6 +1333,10 @@ export function App({
       handleCopyUrl();
       return;
     }
+    if (str === 'C') {
+      handleCopyClone();
+      return;
+    }
     if (str === ' ' || key.name === 'space') {
       if (view !== 'downloads') {
         if (!showPreview) {
@@ -1034,20 +1349,37 @@ export function App({
       return;
     }
 
-    // When README pane is focused, let <scrollbox focused> handle arrows/PgUp/PgDn/Home/End.
+    // When README pane is focused, support Vim j/k/g/G scrolling alongside native ScrollBox keys.
     if (focusPane === 'readme' && showPreview) {
       if (key.name === 'escape') {
         if (effectivePreview === 'full') setPreviewMode('split');
         setFocusPane('list');
         return;
       }
-      if (
-        ['up', 'down', 'pageup', 'pagedown', 'home', 'end'].includes(key.name)
-      ) {
+      if (str === 'j') {
+        readmeScrollRef.current?.scrollBy(3);
         return;
       }
-      // Forward action keys (q, ?, Tab, Enter, d, r, 1-3, D) to the reducer.
-      if (['q', '?', 'd', 'D', 'r', '1', '2', '3'].includes(str) || ['tab', 'return'].includes(key.name)) {
+      if (str === 'k') {
+        readmeScrollRef.current?.scrollBy(-3);
+        return;
+      }
+      if (str === 'g') {
+        readmeScrollRef.current?.scrollTo(0);
+        return;
+      }
+      if (str === 'G') {
+        readmeScrollRef.current?.scrollTo(999999);
+        return;
+      }
+      if (['up', 'down', 'pageup', 'pagedown', 'home', 'end'].includes(key.name)) {
+        return;
+      }
+      // Forward action keys (q, ?, Tab, Enter, d, s, /, r, t, 1-3, D) to the reducer.
+      if (
+        ['q', '?', 'd', 'D', 's', '/', 'r', 't', '1', '2', '3'].includes(str) ||
+        ['tab', 'return'].includes(key.name)
+      ) {
         dispatchKey(str, key);
       }
       return;
@@ -1090,6 +1422,38 @@ export function App({
         ? `${catalogueItems.length} of ${state.catalogue?.length ?? 0} pkgs`
         : `${jobs.length} jobs`;
 
+  const clonedIds = useMemo(
+    () =>
+      new Set<string>(
+        (state.catalogue ?? [])
+          .filter((entry: any) => isDownloadedEntry(entry) && entry?.available !== false)
+          .map((entry: any) => String(entry?.fullName || entry?.id || '').toLowerCase())
+          .filter(Boolean),
+      ),
+    [state.catalogue],
+  );
+  const starredIds = useMemo(
+    () =>
+      new Set<string>(
+        (state.catalogue ?? [])
+          .filter((entry: any) => Boolean(entry?.starred))
+          .map((entry: any) => String(entry?.fullName || entry?.id || '').toLowerCase())
+          .filter(Boolean),
+      ),
+    [state.catalogue],
+  );
+  const downloadedCount = useMemo(
+    () => (state.catalogue ?? []).filter((entry: any) => isDownloadedEntry(entry)).length,
+    [state.catalogue],
+  );
+  const starredCount = starredIds.size;
+  const catalogueTab: 'downloaded' | 'starred' =
+    state.catalogueTab === 'starred' ? 'starred' : 'downloaded';
+
+  const selectedKey = selectedRepo ? String(selectedRepo.fullName || '').toLowerCase() : '';
+  const selectedIsCloned = selectedKey ? clonedIds.has(selectedKey) : false;
+  const selectedIsStarred = selectedKey ? starredIds.has(selectedKey) : false;
+
   return (
     <box flexDirection="column" width="100%" height="100%" backgroundColor={THEME.bg}>
       <Header
@@ -1098,6 +1462,9 @@ export function App({
         topic={state.topic}
         catalogueQuery={state.catalogueQuery}
         catalogueSort={state.catalogueSort}
+        catalogueTab={catalogueTab}
+        downloadedCount={downloadedCount}
+        starredCount={starredCount}
         activeJobCount={activeJobs.length}
         width={width}
         onSelectView={(nextView) => {
@@ -1114,6 +1481,18 @@ export function App({
           }));
           ensureData(nextPeriod, false);
         }}
+        onSelectTopicSort={(nextSort) => {
+          const t = stateRef.current.topic;
+          if (!t?.active || !t.slug) return;
+          ensureTopic(t.slug, t.query || t.slug, true, nextSort);
+        }}
+        onSelectCatalogueTab={(nextTab) => {
+          updateState((prev) => ({
+            ...prev,
+            catalogueTab: nextTab,
+            catalogueSelected: 0,
+          }));
+        }}
         onClearTopic={() => dispatchKey('', { name: 'escape' })}
       />
 
@@ -1129,6 +1508,8 @@ export function App({
               view={view}
               focused={focusPane === 'list'}
               hasSplitRight={showPreview}
+              clonedIds={clonedIds}
+              starredIds={starredIds}
               trendingItems={trendingItems}
               trendingSelected={trendingSelected}
               trendingLoading={Boolean(trendingEntry.loading || trendingEntry.fetchedAt == null)}
@@ -1136,6 +1517,7 @@ export function App({
               trendingError={trendingEntry.error ?? null}
               trendingExhausted={Boolean(trendingEntry.exhausted)}
               topic={state.topic}
+              catalogueTab={catalogueTab}
               catalogueTotal={state.catalogue?.length ?? 0}
               catalogueItems={catalogueItems}
               catalogueSelected={catalogueSelected}
@@ -1160,14 +1542,7 @@ export function App({
                 });
                 setTimeout(() => dispatchKey('', { name: 'return' }), 0);
               }}
-              onLoadMore={() => {
-                // Jump to end and trigger next-page lazy load
-                updateState((prev) => ({
-                  ...prev,
-                  selected: Math.max(0, trendingItems.length - 1),
-                }));
-                setTimeout(() => dispatchKey('', { name: 'right' }), 0);
-              }}
+              onLoadMore={triggerLoadMore}
               onCancelJob={handleCancelJob}
             />
           </box>
@@ -1187,12 +1562,21 @@ export function App({
               imageProtocol={imageProtocol}
               spinnerFrame={spinnerFrame}
               isFullScreen={effectivePreview === 'full'}
+              isCloned={selectedIsCloned}
+              isStarred={selectedIsStarred}
+              topics={selectedTopics}
+              scrollBoxRef={readmeScrollRef}
               onFocus={() => setFocusPane('readme')}
               onToggleImages={cycleImageProtocol}
               onCyclePreviewMode={cyclePreviewMode}
               onOpenUrl={handleOpenUrl}
               onCopyUrl={handleCopyUrl}
               onDownload={() => dispatchKey('d', { name: 'd' })}
+              onToggleStar={() => selectedRepo && handleToggleStar(selectedRepo)}
+              onSelectTopic={(slug) => {
+                updateState((prev) => ({ ...prev, view: 'trending' }));
+                ensureTopic(slug, slug, false);
+              }}
             />
           </box>
         )}

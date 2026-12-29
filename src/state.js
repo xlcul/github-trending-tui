@@ -4,7 +4,14 @@
  * unit test. Side effects are returned as action objects for app.js to run.
  */
 
-import { PERIODS, TOPIC_PAGE_SIZE, nextTrendingLanguages, normalizeTopicSlug } from './trending.js';
+import {
+  PERIODS,
+  TOPIC_PAGE_SIZE,
+  TOPIC_SORTS,
+  DEFAULT_TOPIC_SORT,
+  nextTrendingLanguages,
+  normalizeTopicSlug,
+} from './trending.js';
 import { normalizeTag, parseTags } from './tags.js';
 import { parseRepoInput } from './library.js';
 
@@ -12,6 +19,9 @@ export const PAGE_SIZE = 10;
 export const CACHE_TTL_MS = 5 * 60 * 1000;
 export const STATUS_TTL_MS = 3500;
 export const VIEWS = ['trending', 'catalogue', 'downloads'];
+
+export const CATALOGUE_TABS = ['downloaded', 'starred'];
+export const DEFAULT_CATALOGUE_TAB = 'downloaded';
 
 export const CATALOGUE_SORTS = [
   { id: 'downloaded', label: 'Recent' },
@@ -21,6 +31,14 @@ export const CATALOGUE_SORTS = [
   { id: 'language', label: 'Language' },
 ];
 export const DEFAULT_CATALOGUE_SORT = 'downloaded';
+
+export function isStarredOnly(entry) {
+  return Boolean(entry?.starred) && entry?.downloadedAt == null && entry?.available !== true;
+}
+
+export function isDownloadedEntry(entry) {
+  return !isStarredOnly(entry);
+}
 
 export function catalogueSortLabel(id) {
   return (
@@ -87,13 +105,15 @@ export function sortCatalogue(entries, sortId = DEFAULT_CATALOGUE_SORT) {
     ? sortId
     : DEFAULT_CATALOGUE_SORT;
   if (id === 'downloaded') {
-    return list.sort((a, b) => compareDescNullsLast(a.downloadedAt, b.downloadedAt));
+    return list.sort((a, b) =>
+      compareDescNullsLast(a.downloadedAt ?? a.starredAt, b.downloadedAt ?? b.starredAt),
+    );
   }
   if (id === 'updated') {
     return list.sort((a, b) => {
       const byUpdated = compareDescNullsLast(a.updatedAt, b.updatedAt);
       if (byUpdated !== 0) return byUpdated;
-      return compareDescNullsLast(a.downloadedAt, b.downloadedAt);
+      return compareDescNullsLast(a.downloadedAt ?? a.starredAt, b.downloadedAt ?? b.starredAt);
     });
   }
   if (id === 'name') {
@@ -123,11 +143,19 @@ export function sortCatalogue(entries, sortId = DEFAULT_CATALOGUE_SORT) {
   });
 }
 
-/** Entries currently visible in the Catalogue: filtered, then sorted. */
+/** Entries currently visible in the Catalogue: split by Downloaded/Starred tab, filtered, then sorted. */
 export function visibleCatalogue(state) {
+  const all = Array.isArray(state?.catalogue) ? state.catalogue : [];
+  const tab = CATALOGUE_TABS.includes(state?.catalogueTab)
+    ? state.catalogueTab
+    : DEFAULT_CATALOGUE_TAB;
+  const scoped =
+    tab === 'starred'
+      ? all.filter((entry) => Boolean(entry?.starred))
+      : all.filter((entry) => isDownloadedEntry(entry));
   const query = state?.catalogueQuery ?? '';
   const sortId = state?.catalogueSort ?? DEFAULT_CATALOGUE_SORT;
-  return sortCatalogue(filterCatalogue(state?.catalogue, query), sortId);
+  return sortCatalogue(filterCatalogue(scoped, query), sortId);
 }
 
 function withCatalogueQuery(state, query, { reset = false } = {}) {
@@ -146,6 +174,7 @@ export function createTopicState() {
     active: false,
     slug: '',
     query: '',
+    sort: DEFAULT_TOPIC_SORT,
     items: [],
     fetchedAt: null,
     loading: false,
@@ -174,14 +203,19 @@ function topicState(state) {
   return state.topic && typeof state.topic === 'object' ? state.topic : createTopicState();
 }
 
+function normalizeTopicSort(sort, fallback = DEFAULT_TOPIC_SORT) {
+  return TOPIC_SORTS.includes(sort) ? sort : fallback;
+}
+
 /**
  * Prepare a topic search when the user submits the prompt, before the fetch
- * starts. Results for a different tag are cleared immediately; the same tag
- * keeps its items until the refreshed ones arrive.
+ * starts. Results for a different tag or sort are cleared immediately; the
+ * same tag + sort keeps its items until the refreshed ones arrive.
  */
-export function topicSearchRequested(state, { slug, query = slug } = {}) {
+export function topicSearchRequested(state, { slug, query = slug, sort } = {}) {
   const prev = topicState(state);
-  const same = prev.slug === slug;
+  const nextSort = normalizeTopicSort(sort, prev.sort || DEFAULT_TOPIC_SORT);
+  const same = prev.slug === slug && (prev.sort || DEFAULT_TOPIC_SORT) === nextSort;
   const text = typeof query === 'string' && query.trim() ? query.trim() : slug;
   return {
     ...state,
@@ -191,6 +225,7 @@ export function topicSearchRequested(state, { slug, query = slug } = {}) {
       active: true,
       slug,
       query: text,
+      sort: nextSort,
       items: same ? prev.items : [],
       fetchedAt: same ? prev.fetchedAt : null,
       loading: false,
@@ -203,9 +238,13 @@ export function topicSearchRequested(state, { slug, query = slug } = {}) {
   };
 }
 
-export function topicFetchStarted(state, { slug, query = slug } = {}) {
+export function topicFetchStarted(state, { slug, query = slug, sort } = {}) {
   const prev = topicState(state);
-  const same = prev.slug === slug && prev.items.length > 0;
+  const nextSort = normalizeTopicSort(sort, prev.sort || DEFAULT_TOPIC_SORT);
+  const same =
+    prev.slug === slug &&
+    (prev.sort || DEFAULT_TOPIC_SORT) === nextSort &&
+    prev.items.length > 0;
   const text = typeof query === 'string' && query.trim() ? query.trim() : prev.query || slug;
   return {
     ...state,
@@ -215,6 +254,7 @@ export function topicFetchStarted(state, { slug, query = slug } = {}) {
       active: true,
       slug,
       query: text,
+      sort: nextSort,
       items: same ? prev.items : [],
       fetchedAt: same ? prev.fetchedAt : null,
       loading: true,
@@ -229,10 +269,11 @@ export function topicFetchStarted(state, { slug, query = slug } = {}) {
 
 export function topicFetchSucceeded(
   state,
-  { slug, items, fetchedAt, pagesFetched = 1, exhausted } = {},
+  { slug, sort, items, fetchedAt, pagesFetched = 1, exhausted } = {},
 ) {
   const prev = topicState(state);
   if (prev.slug !== slug) return state;
+  if (sort && (prev.sort || DEFAULT_TOPIC_SORT) !== sort) return state;
   const nextItems = Array.isArray(items) ? items : [];
   const pageCount = Number.isFinite(Number(pagesFetched)) ? Number(pagesFetched) : 1;
   return {
@@ -240,6 +281,7 @@ export function topicFetchSucceeded(
     selected: clamp(state.selected ?? 0, 0, Math.max(0, nextItems.length - 1)),
     topic: {
       ...prev,
+      sort: normalizeTopicSort(sort, prev.sort || DEFAULT_TOPIC_SORT),
       items: nextItems,
       fetchedAt: fetchedAt ?? Date.now(),
       loading: false,
@@ -338,6 +380,7 @@ export function createState({
   jobs = [],
   catalogueQuery = '',
   catalogueSort = DEFAULT_CATALOGUE_SORT,
+  catalogueTab = DEFAULT_CATALOGUE_TAB,
 } = {}) {
   const startPeriod = PERIODS.includes(period) ? period : 'daily';
   return {
@@ -350,6 +393,7 @@ export function createState({
     catalogueSort: CATALOGUE_SORTS.some((sort) => sort.id === catalogueSort)
       ? catalogueSort
       : DEFAULT_CATALOGUE_SORT,
+    catalogueTab: CATALOGUE_TABS.includes(catalogueTab) ? catalogueTab : DEFAULT_CATALOGUE_TAB,
     helpOpen: false,
     helpScroll: 0,
     browser: browser === 'default' ? 'default' : 'zen',
@@ -676,10 +720,11 @@ function handlePromptKey(state, str, key) {
           action: null,
         };
       }
-      const next = { ...topicSearchRequested(state, { slug, query: raw }), prompt: null };
+      const sort = normalizeTopicSort(state.topic?.sort, DEFAULT_TOPIC_SORT);
+      const next = { ...topicSearchRequested(state, { slug, query: raw, sort }), prompt: null };
       return {
         state: next,
-        action: { type: 'fetch-topic', slug, query: raw, force: false },
+        action: { type: 'fetch-topic', slug, query: raw, sort, force: false },
       };
     }
     const edited = editPromptValue(prompt, str, key, 50);
@@ -728,9 +773,16 @@ function handleTrendingKey(state, str, key) {
   const hasItems = count > 0;
   const noop = { state, action: null };
 
-  // s opens the GitHub topic ("search by tag") prompt. While a topic search
-  // is active it is prefilled so the user can adjust the tag.
-  if (str === 's' || str === 'S') {
+  // s stars/unstars the selected repository (adds to Catalogue Starred without cloning).
+  if (str === 's') {
+    if (!hasItems) return noop;
+    const repo = items[clamp(state.selected, 0, count - 1)];
+    return { state, action: { type: 'toggle-star', repo } };
+  }
+
+  // / (or Shift+S) opens the GitHub topic ("search by tag") prompt. While a topic
+  // search is active it is prefilled so the user can adjust the tag.
+  if (str === '/' || str === 'S') {
     const value = topic ? String(state.topic.query || state.topic.slug || '') : '';
     return {
       state: { ...state, prompt: { type: 'topic', value, error: null } },
@@ -738,41 +790,64 @@ function handleTrendingKey(state, str, key) {
     };
   }
 
-  // Time period selector: 1/2/3 pick directly, t cycles forward. Picking a
-  // period leaves an active topic search and returns to the normal list.
-  let nextPeriod = null;
-  if (str === '1') nextPeriod = 'daily';
-  else if (str === '2') nextPeriod = 'weekly';
-  else if (str === '3') nextPeriod = 'monthly';
-  else if (str === 't' || str === 'T') {
-    const index = PERIODS.indexOf(state.period);
-    nextPeriod = PERIODS[(index + 1) % PERIODS.length];
-  }
-
-  if (nextPeriod) {
-    if (topic) {
-      const next = {
-        ...state,
-        period: nextPeriod,
-        selected: 0,
-        status: null,
-        topic: { ...state.topic, active: false },
+  // When browsing a topic, 1/2/3 and t switch between Rising, Active, and
+  // All-Time sort modes (Esc returns to Trending). In normal Trending, 1/2/3
+  // and t switch Daily / Weekly / Monthly periods.
+  if (topic) {
+    const currentSort = normalizeTopicSort(topic.sort, DEFAULT_TOPIC_SORT);
+    let nextSort = null;
+    if (str === '1') nextSort = 'rising';
+    else if (str === '2') nextSort = 'active';
+    else if (str === '3') nextSort = 'stars';
+    else if (str === 't' || str === 'T') {
+      const idx = TOPIC_SORTS.indexOf(currentSort);
+      nextSort = TOPIC_SORTS[(idx + 1) % TOPIC_SORTS.length];
+    }
+    if (nextSort) {
+      if (nextSort === currentSort) return noop;
+      const next = topicSearchRequested(state, {
+        slug: topic.slug,
+        query: topic.query || topic.slug,
+        sort: nextSort,
+      });
+      return {
+        state: next,
+        action: {
+          type: 'fetch-topic',
+          slug: topic.slug,
+          query: topic.query || topic.slug,
+          sort: nextSort,
+          force: true,
+        },
       };
+    }
+  } else {
+    let nextPeriod = null;
+    if (str === '1') nextPeriod = 'daily';
+    else if (str === '2') nextPeriod = 'weekly';
+    else if (str === '3') nextPeriod = 'monthly';
+    else if (str === 't' || str === 'T') {
+      const index = PERIODS.indexOf(state.period);
+      nextPeriod = PERIODS[(index + 1) % PERIODS.length];
+    }
+
+    if (nextPeriod) {
+      if (nextPeriod === state.period) return noop;
+      const next = { ...state, period: nextPeriod, selected: 0, status: null };
       return { state: next, action: { type: 'fetch', period: nextPeriod, force: false } };
     }
-    if (nextPeriod === state.period) return noop;
-    const next = { ...state, period: nextPeriod, selected: 0, status: null };
-    return { state: next, action: { type: 'fetch', period: nextPeriod, force: false } };
   }
 
   if (str === 'r' || str === 'R') {
     if (topic) {
+      const sort = normalizeTopicSort(topic.sort, DEFAULT_TOPIC_SORT);
       return {
         state,
         action: {
           type: 'fetch-topic',
           slug: state.topic.slug,
           query: state.topic.query || state.topic.slug,
+          sort,
           force: true,
         },
       };
@@ -825,6 +900,7 @@ function handleTrendingKey(state, str, key) {
     if (topic) {
       if (topic.loadingMore || topic.exhausted) return noop;
       const startPage = Math.max(1, Number(topic.pagesFetched) || 1) + 1;
+      const sort = normalizeTopicSort(topic.sort, DEFAULT_TOPIC_SORT);
       return {
         state: {
           ...state,
@@ -835,6 +911,7 @@ function handleTrendingKey(state, str, key) {
           type: 'fetch-more-topic',
           slug: topic.slug,
           query: topic.query || topic.slug,
+          sort,
           pages: [startPage, startPage + 1],
         },
       };
@@ -895,6 +972,14 @@ function handleCatalogueKey(state, str, key) {
   const noop = { state, action: null };
 
   // Catalogue-wide keys work even when nothing is visible.
+  if (str === '1' || str === '2') {
+    const nextTab = str === '1' ? 'downloaded' : 'starred';
+    if (nextTab === (state.catalogueTab ?? DEFAULT_CATALOGUE_TAB)) return noop;
+    return {
+      state: { ...state, catalogueTab: nextTab, catalogueSelected: 0 },
+      action: null,
+    };
+  }
   if (str === 'a' || str === 'A') {
     return {
       state: { ...state, prompt: { type: 'add', value: '', error: null } },
@@ -933,6 +1018,7 @@ function handleCatalogueKey(state, str, key) {
 
   const selected = clamp(state.catalogueSelected ?? 0, 0, count - 1);
   const entry = entries[selected];
+  const starredOnly = isStarredOnly(entry);
 
   const moveTo = (index) => {
     const target = clamp(index, 0, count - 1);
@@ -947,12 +1033,51 @@ function handleCatalogueKey(state, str, key) {
   if (name === 'end' || str === 'G') return moveTo(count - 1);
 
   if (name === 'return' || name === 'enter' || str === 'o' || str === 'O') {
+    if (starredOnly) {
+      return { state, action: { type: 'open', url: entry.url, fullName: entry.fullName } };
+    }
     return { state, action: { type: 'open-folder', entry } };
   }
-  if (str === 'u' || str === 'U') {
+  if (str === 'U') {
+    const tab = CATALOGUE_TABS.includes(state.catalogueTab)
+      ? state.catalogueTab
+      : DEFAULT_CATALOGUE_TAB;
+    if (tab !== 'downloaded') {
+      return {
+        state,
+        action: {
+          type: 'notice',
+          text: 'Switch to Downloaded (1) to update all downloaded repos.',
+          tone: 'info',
+        },
+      };
+    }
+    const targets = entries.filter((item) => isDownloadedEntry(item) && item.available !== false);
+    if (targets.length === 0) {
+      return {
+        state,
+        action: {
+          type: 'notice',
+          text: 'No downloaded repositories on disk to update.',
+          tone: 'info',
+        },
+      };
+    }
+    return { state, action: { type: 'update-all', entries: targets } };
+  }
+  if (str === 'u') {
+    if (starredOnly) {
+      return {
+        state,
+        action: { type: 'notice', text: `${entry.fullName} is starred only — press d to clone it.`, tone: 'info' },
+      };
+    }
     return { state, action: { type: 'update', entry } };
   }
   if (str === 'x' || str === 'X' || name === 'delete') {
+    if (starredOnly) {
+      return { state, action: { type: 'toggle-star', repo: entry } };
+    }
     return {
       state: { ...state, prompt: { type: 'remove', entry, choice: 'no' } },
       action: null,
@@ -970,10 +1095,9 @@ function handleCatalogueKey(state, str, key) {
   if (str === 'b' || str === 'B') {
     return { state, action: { type: 'open', url: entry.url, fullName: entry.fullName } };
   }
-  // d and Shift+R re-download a package whose folder went missing. For a
-  // package that is still on disk, point at u (update) instead.
+  // d and Shift+R download a starred-only repo or re-download a missing folder.
   if (str === 'd' || str === 'R') {
-    if (entry.available === false) {
+    if (starredOnly || entry.available === false) {
       return {
         state: { ...state, prompt: { type: 'download', repo: entry, choice: 'yes' } },
         action: null,

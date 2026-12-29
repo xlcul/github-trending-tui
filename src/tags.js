@@ -41,7 +41,8 @@ export function parseTags(input) {
   return normalizeTags(String(input ?? '').split(/[,\n]/));
 }
 
-/** Default tags attached when a trending repository is downloaded. */
+/** Default tags attached when a repository is downloaded (language + GitHub About topics). */
 export function defaultTags(repo) {
-  return normalizeTags([repo?.language, 'trending']);
+  const topics = Array.isArray(repo?.topics) ? repo.topics : [];
+  return normalizeTags([repo?.language, ...topics, 'trending']);
 }

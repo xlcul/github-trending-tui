@@ -88,12 +88,12 @@ export function Footer({
   } else if (view === 'catalogue') {
     centerContent = (
       <text fg={THEME.muted}>
-        <strong fg={THEME.textSoft}>↑↓</strong> move  {' '}
-        <strong fg={THEME.textSoft}>⏎</strong> folder  {' '}
-        <strong fg={THEME.textSoft}>u</strong> update  {' '}
+        <strong fg={THEME.textSoft}>1/2</strong> list  {' '}
+        <strong fg={THEME.textSoft}>⏎</strong> open  {' '}
+        <strong fg={THEME.textSoft}>d</strong> clone  {' '}
         <strong fg={THEME.textSoft}>/</strong> filter  {' '}
         <strong fg={THEME.textSoft}>t</strong> tags  {' '}
-        <strong fg={THEME.textSoft}>p</strong> preview  {' '}
+        <strong fg={THEME.textSoft}>x</strong> remove  {' '}
         <strong fg={THEME.textSoft}>?</strong> help
       </text>
     );
@@ -113,10 +113,10 @@ export function Footer({
       <text fg={THEME.muted}>
         <strong fg={THEME.textSoft}>↑↓/wheel</strong> move  {' '}
         <strong fg={THEME.textSoft}>⏎</strong> {openLabel}  {' '}
+        <strong fg={THEME.textSoft}>s</strong> star  {' '}
         <strong fg={THEME.textSoft}>d</strong> clone  {' '}
+        <strong fg={THEME.textSoft}>/</strong> topic  {' '}
         <strong fg={THEME.textSoft}>p</strong> layout  {' '}
-        <strong fg={THEME.textSoft}>s</strong> topic  {' '}
-        <strong fg={THEME.textSoft}>c</strong> copy  {' '}
         <strong fg={THEME.textSoft}>?</strong> help
       </text>
     );
