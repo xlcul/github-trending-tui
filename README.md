@@ -37,7 +37,8 @@ Scrolling past the last loaded item with `↓`/`j` or the mouse wheel (or paging
 - **Star without cloning (`s`) & split Catalogue lists** — press `s` in Trending to bookmark repositories (like awesome lists or references) without cloning them. The Catalogue tab splits cleanly into **Downloaded (`1`)** and **★ Starred (`2`)**, with `✓ cloned` and `★ starred` badges across the app.
 - **Batch update downloaded repos (`Shift+U`)** — in Catalogue's **Downloaded** list, press `Shift+U` to queue `git pull --ff-only` for every downloaded repository at once, or `u` for the selected one.
 - **Quick copy & persisted preferences** — press `c` to copy the selected repository's HTTPS URL or `Shift+C` to copy `git clone <url>` (OSC-52 + system clipboard). Your pane mode, image protocol, and Catalogue sort order are saved automatically in `<libraryDir>/.ghtrend-prefs.json`.
-- **Three tabs** — `Trending`, `Catalogue`, and `Downloads` — cycled with `Tab` / `Shift+Tab`, or jump straight to Downloads with `Shift+D`.
+- **Three tabs** — `Trending`, `Catalogue`, and `Downloads` — cycled with `Tab` / `Shift+Tab`.
+- **Download from a URL or clipboard (`Ctrl+D` / `Shift+D`)** — opens a text prompt from any tab, auto-pastes clipboard text fully selected, and accepts full GitHub URLs or `owner/repo` before cloning into your library.
 - **Little Zen integration** — `Enter` in Trending (or `b` in Catalogue) opens the selected repository with `zen.exe -url <url>`, routing directly into Zen Browser's compact **Little Zen** mini window (or your system default browser with `--browser default`).
 - **One-at-a-time git queue** — `d` confirms and runs `git clone --depth 1` into `~/Projects/github/<owner>/<name>`, showing live phase, percentage, and progress bar in **Downloads**. `x` cancels a queued or running job, killing the entire git process tree (`taskkill /T /F` on Windows, process group on macOS/Linux) and cleaning up partial clones.
 - **Legacy Node.js fallback** — the original zero-dependency Node.js ANSI TUI remains available as `ghtrend-legacy` (`npm run start:legacy`).
@@ -129,7 +130,7 @@ By default, downloaded repositories and metadata live in:
 | Key | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab` | Cycle tabs: Trending → Catalogue → Downloads |
-| `Shift+D` (`D`) | Jump directly to the Downloads view |
+| `Ctrl+D` / `Shift+D` (`D`) | Download a repository by GitHub URL or `owner/repo` (auto-pastes clipboard text highlighted) |
 | `c` | Copy selected repository's HTTPS URL to clipboard |
 | `Shift+C` (`C`) | Copy `git clone <url>` command to clipboard |
 | `?` | Open/close the in-app help overlay |
@@ -195,7 +196,7 @@ By default, downloaded repositories and metadata live in:
 ### Dialogs & text prompts
 
 - **Confirmations (Download / Remove):** `←`/`→` (or `h`/`l`) moves between Yes and No; `Enter` activates the highlighted choice; `y`/`n` confirm/cancel immediately. Download defaults to **Yes**; Remove defaults to **No**.
-- **Text prompts (Topic search, Filter, Add repo, Tags):** type to edit, `Backspace` deletes, `Ctrl+U` clears, `Enter` submits, `Esc` cancels.
+- **Text prompts (Download URL, Topic search, Filter, Add repo, Tags):** type to edit, `Backspace` deletes, `Ctrl+U` clears, `Enter` submits, `Esc` cancels. The Download URL prompt (`Ctrl+D` / `Shift+D`) auto-pastes clipboard text selected so typing replaces it immediately; if the clipboard is empty, type a GitHub URL or `owner/repo` manually.
 
 ## Options
 

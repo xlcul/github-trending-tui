@@ -473,24 +473,75 @@ test('Tab and Shift+Tab cycle Trending, Catalogue and Downloads', () => {
   assert.equal(result.state.view, 'trending');
 });
 
-test('Shift+D jumps to the downloads tab from any view and selects the newest job', () => {
-  const fromTrending = press({ ...readyState(2), selected: 1 }, 'D');
-  assert.equal(fromTrending.state.view, 'downloads');
-  assert.equal(fromTrending.action, null);
+test('Ctrl+D and Shift+D open the download-from-URL prompt from any view', () => {
+  for (const [str, key] of [
+    ['D', {}],
+    ['d', { name: 'd', shift: true }],
+    ['', { name: 'd', ctrl: true }],
+  ]) {
+    for (const view of ['trending', 'catalogue', 'downloads']) {
+      const base = { ...readyState(2), view };
+      const opened = press(base, str, key);
+      assert.equal(opened.action, null);
+      assert.equal(opened.state.view, view, 'the modal does not switch tabs');
+      assert.deepEqual(opened.state.prompt, {
+        type: 'add',
+        value: '',
+        error: null,
+        mode: 'download',
+      });
+    }
+  }
 
-  const cat = catalogueState(3, { jobs: makeJobs() });
-  const fromCatalogue = press({ ...cat, view: 'catalogue', catalogueSelected: 2, downloadsSelected: 2 }, 'D');
-  assert.equal(fromCatalogue.state.view, 'downloads');
-  assert.equal(fromCatalogue.state.downloadsSelected, 0);
-  assert.equal(fromCatalogue.state.catalogueSelected, 2, 'other tab cursors are remembered');
+  // Selecting the auto-pasted clipboard text replaces it on the first edit.
+  const prefilled = {
+    ...readyState(2),
+    prompt: {
+      type: 'add',
+      value: 'https://github.com/acme/widget',
+      error: null,
+      mode: 'download',
+      selected: true,
+    },
+  };
+  assert.equal(press(prefilled, '', { name: 'backspace' }).state.prompt.value, '');
+  assert.equal(press(prefilled, 'm').state.prompt.value, 'm');
+  assert.equal(press(prefilled, 'm').state.prompt.selected, false);
+  assert.equal(
+    press({ ...prefilled, prompt: { ...prefilled.prompt, value: 'microsoft/vscode' } }, '', { name: 'return' }).action.repo.fullName,
+    'microsoft/vscode',
+  );
+
+  // Full URLs and owner/repo both flow through add-repo; invalid text keeps
+  // the prompt open with an error; Esc cancels.
+  const fullUrl = press(
+    { ...prefilled, prompt: { ...prefilled.prompt, value: 'https://github.com/acme/widget.git' } },
+    '',
+    { name: 'return' },
+  );
+  assert.equal(fullUrl.state.prompt, null);
+  assert.deepEqual(fullUrl.action, {
+    type: 'add-repo',
+    repo: {
+      owner: 'acme',
+      name: 'widget',
+      fullName: 'acme/widget',
+      url: 'https://github.com/acme/widget',
+    },
+  });
+  const invalid = press({ ...prefilled, prompt: { ...prefilled.prompt, value: 'not a repo' } }, '', { name: 'return' });
+  assert.equal(invalid.action, null);
+  assert.match(invalid.state.prompt.error, /Use owner\/repo/);
+  assert.equal(press(prefilled, '', { name: 'escape' }).state.prompt, null);
 
   // Lowercase d in the catalogue is not a download shortcut for a package
   // that is already on disk: it only reminds the user to update it.
+  const cat = catalogueState(3, { jobs: makeJobs() });
   const catView = { ...cat, view: 'catalogue' };
   const lower = press(catView, 'd');
   assert.equal(lower.state.view, 'catalogue');
   assert.equal(lower.state, catView);
-  assert.match(lower.action.text, /is already downloaded — press u to update it\.$/);
+  assert.match(lower.action.text, /is already downloaded .* press u to update it\.$/);
   assert.equal(lower.action.tone, 'info');
 });
 

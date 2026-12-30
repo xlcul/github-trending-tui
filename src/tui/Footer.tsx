@@ -71,7 +71,7 @@ export function Footer({
     centerContent = (
       <text fg={THEME.blue}>
         {spinner} {activeJobLabel} <span fg={THEME.subtle}>·</span>{' '}
-        <strong fg={THEME.textSoft}>D</strong> <span fg={THEME.muted}>queue</span>
+        <strong fg={THEME.textSoft}>Tab</strong> <span fg={THEME.muted}>queue</span>
       </text>
     );
   } else if (focusPane === 'readme' && showPreview) {
@@ -115,6 +115,7 @@ export function Footer({
         <strong fg={THEME.textSoft}>⏎</strong> {openLabel}  {' '}
         <strong fg={THEME.textSoft}>s</strong> star  {' '}
         <strong fg={THEME.textSoft}>d</strong> clone  {' '}
+        <strong fg={THEME.textSoft}>Ctrl+D</strong> url  {' '}
         <strong fg={THEME.textSoft}>/</strong> topic  {' '}
         <strong fg={THEME.textSoft}>p</strong> layout  {' '}
         <strong fg={THEME.textSoft}>?</strong> help

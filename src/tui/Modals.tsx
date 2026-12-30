@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import path from 'node:path';
 import { confirmationChoice, visibleCatalogue } from '../state.js';
 import { normalizeTopicSlug } from '../trending.js';
@@ -97,11 +97,21 @@ export function TextPromptModal({
   onCancel,
 }: TextPromptModalProps) {
   const value = String(prompt.value ?? '');
+  const inputRef = useRef<any>(null);
+  const isDownloadPrompt = prompt.type === 'add' && prompt.mode === 'download';
   let title = '';
   let hint = '';
   let placeholder = '';
   let info = '';
-  let infoColor: string = THEME.muted;
+  let infoColor: string = THEME.blue;
+  let submitLabel = 'Enter · Apply';
+
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input || !prompt.selected) return;
+    input.focus?.();
+    input.selectAll?.();
+  }, [prompt.selected, prompt.value]);
 
   if (prompt.type === 'tags') {
     title = `Tags · ${prompt.entry?.fullName ?? ''}`;
@@ -116,12 +126,20 @@ export function TextPromptModal({
     info = `${visibleCount} of ${total} ${total === 1 ? 'package' : 'packages'} match`;
     infoColor = THEME.blue;
   } else if (prompt.type === 'add') {
-    title = 'Add repository';
-    hint = 'Enter owner/repo or a GitHub URL.';
+    title = isDownloadPrompt ? 'Download repository' : 'Add repository';
+    hint = isDownloadPrompt
+      ? 'Enter a GitHub URL or owner/repo. Clipboard text is preselected.'
+      : 'Enter owner/repo or a GitHub URL.';
     placeholder = 'microsoft/vscode';
+    if (isDownloadPrompt) submitLabel = 'Enter · Download';
     if (prompt.error) {
       info = prompt.error;
       infoColor = THEME.red;
+    } else if (isDownloadPrompt && prompt.clipboardLoading) {
+      info = 'Reading clipboard…';
+      infoColor = THEME.muted;
+    } else if (isDownloadPrompt && prompt.selected && value) {
+      info = 'Clipboard text selected — type to replace it or press Enter to download.';
     }
   } else if (prompt.type === 'topic') {
     title = 'Search GitHub topics';
@@ -174,6 +192,7 @@ export function TextPromptModal({
           borderColor={THEME.borderFocus}
         >
           <input
+            ref={inputRef}
             focused
             value={value}
             placeholder={placeholder}
@@ -191,7 +210,7 @@ export function TextPromptModal({
           </box>
           <box paddingX={2} backgroundColor={THEME.blue} onMouseDown={() => onSubmit(value)}>
             <text fg={THEME.onAccent}>
-              <strong>Enter · Apply</strong>
+              <strong>{submitLabel}</strong>
             </text>
           </box>
         </box>
@@ -226,6 +245,7 @@ const HELP_SECTIONS = [
       ['Enter', 'Open selected repository in Little Zen (or default browser)'],
       ['s', 'Star / unstar repository (bookmarks to Catalogue without cloning)'],
       ['d', 'Download selected repository into ~/Projects/github'],
+      ['Ctrl+D / Shift+D', 'Download a repository by GitHub URL or owner/repo (pastes clipboard)'],
       ['/ or Shift+S', 'Search GitHub by topic tag (Esc returns to Trending)'],
       ['r', 'Force refresh current list'],
     ],
@@ -235,7 +255,6 @@ const HELP_SECTIONS = [
     rows: [
       ['Tab / Shift+Tab', 'Cycle Trending, Catalogue and Downloads tabs'],
       ['1 / 2 (Catalogue)', 'Switch between Downloaded and ★ Starred lists'],
-      ['Shift+D', 'Jump directly to Downloads queue'],
       ['Enter / o', 'Open cloned folder (or Little Zen for starred-only repos)'],
       ['u / Shift+U', 'Update selected repo / update all downloaded repos'],
       ['d / t / x', 'Clone starred/missing, edit tags, or remove/unstar'],

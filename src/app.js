@@ -51,6 +51,7 @@ import {
   STATUS_TTL_MS,
 } from './state.js';
 import { renderApp, maxHelpScroll, SPINNER_FRAMES } from './ui.js';
+import { readClipboardText } from './clipboard.js';
 
 const ALT_SCREEN_ON = '\x1b[?1049h';
 const ALT_SCREEN_OFF = '\x1b[?1049l';
@@ -79,6 +80,7 @@ const RESTORE = `\x1b[0m${SHOW_CURSOR}${ENABLE_WRAP}${SYNC_END}${ALT_SCREEN_OFF}
  * @param {(slug: string, ctx: { signal: AbortSignal, page: number }) => Promise<{items: object[], fetchedAt?: number, page?: number, exhausted?: boolean}>} [options.fetchTopicImpl]
  * @param {typeof openUrl} [options.openUrlImpl]
  * @param {typeof openFolderInExplorer} [options.openFolderImpl]
+ * @param {() => string} [options.readClipboardImpl] injection point for clipboard reads (tests)
  * @param {NodeJS.ProcessEnv} [options.env]
  * @param {boolean} [options.color]
  */
@@ -96,6 +98,7 @@ export function runTui({
   fetchTopicImpl,
   openUrlImpl = openUrl,
   openFolderImpl = openFolderInExplorer,
+  readClipboardImpl = readClipboardText,
   env = process.env,
   color,
 } = {}) {
@@ -577,7 +580,7 @@ export function runTui({
     );
     if (busy) {
       showStatus(
-        `Cannot remove ${entry.fullName} while a download or update is in progress. Cancel it in Downloads (Shift+D) first.`,
+        `Cannot remove ${entry.fullName} while a download or update is in progress. Cancel it in Downloads (Tab) first.`,
         'error',
       );
       return;
@@ -707,8 +710,32 @@ export function runTui({
 
   function onKeypress(str, key = {}) {
     if (closed) return;
+    const hadPrompt = Boolean(state.prompt);
     const result = handleKey(state, str, key);
     state = result.state;
+
+    // Ctrl+D / Shift+D opens the download prompt and auto-pastes the
+    // clipboard contents highlighted, ready to replace or submit.
+    if (
+      !hadPrompt &&
+      state.prompt?.type === 'add' &&
+      state.prompt.mode === 'download' &&
+      !state.prompt.value
+    ) {
+      let pasted = '';
+      try {
+        pasted = String(readClipboardImpl?.() ?? '').trim().slice(0, 300);
+      } catch {
+        pasted = '';
+      }
+      if (pasted) {
+        state = {
+          ...state,
+          prompt: { ...state.prompt, value: pasted, selected: true },
+        };
+      }
+    }
+
     const action = result.action;
 
     if (action?.type === 'quit') {

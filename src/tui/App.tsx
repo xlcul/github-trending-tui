@@ -58,6 +58,7 @@ import {
   STATUS_TTL_MS,
 } from '../state.js';
 import { fetchReadme, createReadmeCache } from '../readme.js';
+import { readClipboardTextAsync } from '../clipboard.js';
 
 import {
   THEME,
@@ -103,6 +104,7 @@ export interface AppProps {
   }) => Promise<string[]>;
   openUrlImpl?: typeof openUrl;
   openFolderImpl?: typeof openFolderInExplorer;
+  readClipboardImpl?: () => string | Promise<string>;
   spawnImpl?: any;
   onQuit?: () => void;
 }
@@ -156,6 +158,7 @@ export function App({
   fetchRepoTopicsImpl,
   openUrlImpl = openUrl,
   openFolderImpl = openFolderInExplorer,
+  readClipboardImpl = readClipboardTextAsync,
   spawnImpl,
   onQuit,
 }: AppProps) {
@@ -948,6 +951,47 @@ export function App({
     }
   }, [renderer, selectedRepo?.url, showStatus]);
 
+  const clipboardPromptSeqRef = useRef(0);
+  const openDownloadPrompt = useCallback(() => {
+    const seq = ++clipboardPromptSeqRef.current;
+    updateState((prev) => ({
+      ...prev,
+      prompt: {
+        type: 'add',
+        value: '',
+        error: null,
+        mode: 'download',
+        clipboardLoading: true,
+      },
+    }));
+
+    const finish = (pasted: string) => {
+      if (closedRef.current || clipboardPromptSeqRef.current !== seq) return;
+      updateState((prev) => {
+        const prompt = prev.prompt;
+        if (!prompt || prompt.type !== 'add' || prompt.mode !== 'download') return prev;
+        if (prompt.value) {
+          return { ...prev, prompt: { ...prompt, clipboardLoading: false } };
+        }
+        return {
+          ...prev,
+          prompt: {
+            ...prompt,
+            value: pasted,
+            selected: Boolean(pasted),
+            error: null,
+            clipboardLoading: false,
+          },
+        };
+      });
+    };
+
+    Promise.resolve()
+      .then(() => readClipboardImpl())
+      .then((text) => finish(String(text ?? '').trim().slice(0, 300)))
+      .catch(() => finish(''));
+  }, [readClipboardImpl, updateState]);
+
   const triggerLoadMore = useCallback(() => {
     const curr = stateRef.current;
     if (curr.view !== 'trending') return;
@@ -1165,7 +1209,7 @@ export function App({
             showStatus(
               `Queued updates for ${queued} ${queued === 1 ? 'repository' : 'repositories'}${
                 skipped > 0 ? ` (${skipped} skipped)` : ''
-              } — Shift+D for queue.`,
+              } — Tab for queue.`,
               'info',
             );
           } else {
@@ -1317,6 +1361,16 @@ export function App({
     // Confirm modal uses existing reducer (y/n/arrows/Enter/Esc)
     if (stateRef.current.prompt) {
       dispatchKey(str, key);
+      return;
+    }
+
+    // Ctrl+D or Shift+D opens the download-from-URL prompt from any view.
+    if (
+      (key.ctrl && String(key.name || '').toLowerCase() === 'd') ||
+      str === 'D' ||
+      (key.shift && String(key.name || '').toLowerCase() === 'd')
+    ) {
+      openDownloadPrompt();
       return;
     }
 
@@ -1615,9 +1669,19 @@ export function App({
           onChange={(nextValue) => {
             updateState((prev) => {
               if (!prev.prompt) return prev;
+              // The native <input> emits "input" when its value prop is updated
+              // programmatically (for example when clipboard text arrives).
+              // Keep the selected/loading flags in that case.
+              if (nextValue === String(prev.prompt.value ?? '')) return prev;
               const next: any = {
                 ...prev,
-                prompt: { ...prev.prompt, value: nextValue, error: null },
+                prompt: {
+                  ...prev.prompt,
+                  value: nextValue,
+                  error: null,
+                  selected: false,
+                  clipboardLoading: false,
+                },
               };
               if (prev.prompt.type === 'filter') {
                 next.catalogueQuery = nextValue;

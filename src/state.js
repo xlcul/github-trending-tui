@@ -600,9 +600,12 @@ function confirmationAction(prompt) {
 function editPromptValue(prompt, str, key, maxLength) {
   const name = String(key.name || '');
   const current = prompt.value ?? '';
+  // Text pasted from the clipboard starts fully selected; the first edit
+  // replaces it just like a native input selection.
+  const selected = Boolean(prompt.selected);
   let value;
   if (name === 'backspace') {
-    value = [...current].slice(0, -1).join('');
+    value = selected ? '' : [...current].slice(0, -1).join('');
   } else if (key.ctrl && name === 'u') {
     value = '';
   } else if (
@@ -612,11 +615,12 @@ function editPromptValue(prompt, str, key, maxLength) {
     !key.meta &&
     !/[\x00-\x1f\x7f]/.test(str)
   ) {
-    value = [...(current + str)].slice(0, maxLength).join('');
+    const base = selected ? '' : current;
+    value = [...(base + str)].slice(0, maxLength).join('');
   } else {
     return null;
   }
-  return { ...prompt, value };
+  return { ...prompt, value, selected: false };
 }
 
 function handlePromptKey(state, str, key) {
@@ -858,8 +862,8 @@ function handleTrendingKey(state, str, key) {
     };
   }
 
-  // Lowercase d asks to download the selected repository. Shift+D (handled
-  // globally) jumps to the downloads tab.
+  // Lowercase d asks to download the selected repository. Ctrl+D / Shift+D
+  // (handled globally) open the download-from-URL prompt.
   if (str === 'd') {
     if (!hasItems) return noop;
     const repo = items[clamp(state.selected, 0, count - 1)];
@@ -1176,8 +1180,21 @@ export function handleKey(state, str, key = {}) {
   // ? opens the help overlay from any view (when no dialog is open).
   if (str === '?') return { state: { ...state, helpOpen: true, helpScroll: 0 }, action: null };
 
-  // Shift+D opens the downloads tab from anywhere.
-  if (str === 'D') return switchView(state, 'downloads');
+  // Ctrl+D or Shift+D opens the download-from-URL prompt from any tab. The
+  // TUI layers fill in clipboard text and highlight it when the modal mounts.
+  if (
+    (key.ctrl && name.toLowerCase() === 'd') ||
+    str === 'D' ||
+    (key.shift && name.toLowerCase() === 'd')
+  ) {
+    return {
+      state: {
+        ...state,
+        prompt: { type: 'add', value: '', error: null, mode: 'download' },
+      },
+      action: null,
+    };
+  }
   // Tab / Shift+Tab cycle the top-level tabs.
   if (name === 'tab') return switchView(state, nextView(state.view, key.shift ? -1 : 1));
 

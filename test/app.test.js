@@ -92,6 +92,7 @@ function makeHarness({
   fetchTopicImpl,
   openUrlImpl,
   openFolderImpl,
+  readClipboardImpl,
   spawnImpl,
   libraryDir,
   period = 'daily',
@@ -134,6 +135,7 @@ function makeHarness({
     browser,
     zenPath,
     libraryDir: libDir,
+    ...(readClipboardImpl ? { readClipboardImpl } : {}),
     ...(spawnImpl ? { spawnImpl } : {}),
     stdin,
     stdout,
@@ -546,9 +548,10 @@ test('runTui confirms and downloads a repository, then manages it from the catal
   assert.equal(fs.existsSync(path.dirname(dest)), true, 'owner folder is created before cloning');
   assert.ok(lastPlain(h).includes('Started downloading owner/daily-2…'));
 
-  // Progress is visible in the Downloads tab (Shift+D).
+  // Progress is visible in the Downloads tab (via Tab).
   clone.child.stderr.emit('data', Buffer.from('Receiving objects:  57% (29/50)\r'));
-  h.stdin.emit('keypress', 'D', { name: 'D', shift: true });
+  h.stdin.emit('keypress', '', { name: 'tab' });
+  h.stdin.emit('keypress', '', { name: 'tab' });
   plain = lastPlain(h);
   assert.ok(plain.includes('Downloading  owner/daily-2'));
   assert.ok(plain.includes('Receiving objects'));
@@ -671,7 +674,8 @@ test('runTui reports failed clones, removes the partial folder and writes no cat
   );
   assert.equal(fs.existsSync(path.join(libraryDir, MANIFEST_FILE)), false, 'no manifest is written');
 
-  h.stdin.emit('keypress', 'D', { name: 'D', shift: true });
+  h.stdin.emit('keypress', '', { name: 'tab' });
+  h.stdin.emit('keypress', '', { name: 'tab' });
   plain = lastPlain(h);
   assert.ok(plain.includes('✖ Failed  owner/daily-1'));
   assert.ok(plain.includes("fatal: repository 'https://github.com/owner/daily-1/' not found"));
@@ -793,7 +797,7 @@ test('runTui queues updates, blocks removing an active package and reports updat
   assert.equal(git.calls.length, 1, 'only one git process runs at a time');
   assert.ok(lastPlain(h).includes('Queued update for owner/daily-2.'));
 
-  h.stdin.emit('keypress', 'D', { name: 'D', shift: true });
+  h.stdin.emit('keypress', '', { name: 'tab' });
   plain = lastPlain(h);
   assert.ok(plain.includes('Updating  owner/daily-1'));
   assert.ok(plain.includes('Queued update  owner/daily-2'));
@@ -844,7 +848,8 @@ test('x in Downloads cancels a running job and discards its partial clone', asyn
   fs.mkdirSync(dest, { recursive: true });
   fs.writeFileSync(path.join(dest, 'partial'), 'x');
 
-  h.stdin.emit('keypress', 'D', { name: 'D', shift: true });
+  h.stdin.emit('keypress', '', { name: 'tab' });
+  h.stdin.emit('keypress', '', { name: 'tab' });
   h.stdin.emit('keypress', 'x', { name: 'x' });
   assert.equal(clone.child.killed, true);
   assert.ok(lastPlain(h).includes('Cancelling owner/daily-1…'));
@@ -1176,6 +1181,82 @@ test('catalogue a adds a repository from owner/repo or a URL and rejects invalid
   await h.done;
 });
 
+test('Ctrl+D and Shift+D open the URL download prompt with selected clipboard text', async (t) => {
+  const libraryDir = tempLibrary(t);
+  const git = makeFakeGit();
+  let clipboard = 'https://github.com/acme/from-clipboard.git';
+  let clipboardReads = 0;
+  const h = makeHarness({
+    libraryDir,
+    spawnImpl: git.spawnImpl,
+    readClipboardImpl: () => {
+      clipboardReads += 1;
+      return clipboard;
+    },
+    columns: 120,
+    rows: 30,
+  });
+  await flush();
+
+  // Ctrl+D opens the modal with clipboard text selected.
+  h.stdin.emit('keypress', '', { name: 'd', ctrl: true });
+  assert.equal(clipboardReads, 1);
+  let plain = lastPlain(h);
+  assert.ok(plain.includes('Download a repository'));
+  assert.ok(plain.includes('> https://github.com/acme/from-clipboard.git'));
+  assert.ok(plain.includes('Clipboard text selected'));
+
+  // The first typed character replaces the selected clipboard text.
+  h.stdin.emit('keypress', 'm', { name: 'm' });
+  plain = lastPlain(h);
+  assert.ok(plain.includes('> m'));
+  assert.ok(!plain.includes('from-clipboard'));
+
+  // Invalid input stays open with a validation error; Esc cancels.
+  h.stdin.emit('keypress', '', { name: 'u', ctrl: true });
+  typeText(h, 'not a repo');
+  h.stdin.emit('keypress', '', { name: 'return' });
+  plain = lastPlain(h);
+  assert.ok(plain.includes('Download a repository'));
+  assert.ok(plain.includes('Use owner/repo (for example microsoft/vscode).'));
+  assert.equal(git.calls.length, 0);
+  h.stdin.emit('keypress', '', { name: 'escape' });
+  assert.ok(!lastPlain(h).includes('Download a repository'));
+
+  // Ctrl+D + Enter clones a full GitHub URL pasted from the clipboard.
+  h.stdin.emit('keypress', '', { name: 'd', ctrl: true });
+  assert.equal(clipboardReads, 2);
+  h.stdin.emit('keypress', '', { name: 'return' });
+  assert.equal(git.calls.length, 1);
+  assert.deepEqual(git.calls[0].args, [
+    'clone', '--depth', '1', '--progress', '--',
+    'https://github.com/acme/from-clipboard',
+    repoDir(libraryDir, 'acme', 'from-clipboard'),
+  ]);
+  git.finish(git.calls[0], 0);
+  assert.ok(lastPlain(h).includes('Downloaded acme/from-clipboard'));
+
+  // Shift+D works from another tab and accepts owner/repo from the clipboard.
+  clipboard = 'microsoft/vscode';
+  h.stdin.emit('keypress', '', { name: 'tab' }); // Catalogue
+  h.stdin.emit('keypress', 'D', { name: 'D', shift: true });
+  plain = lastPlain(h);
+  assert.ok(plain.includes('> microsoft/vscode'));
+  assert.equal(clipboardReads, 3);
+  h.stdin.emit('keypress', '', { name: 'return' });
+  assert.equal(git.calls.length, 2);
+  assert.deepEqual(git.calls[1].args, [
+    'clone', '--depth', '1', '--progress', '--',
+    'https://github.com/microsoft/vscode',
+    repoDir(libraryDir, 'microsoft', 'vscode'),
+  ]);
+  git.finish(git.calls[1], 0);
+  assert.ok(lastPlain(h).includes('Downloaded microsoft/vscode'));
+
+  h.stdin.emit('keypress', 'q', { name: 'q' });
+  await h.done;
+});
+
 test('catalogue d/R re-downloads a missing folder and points at u for present packages', async (t) => {
   const libraryDir = tempLibrary(t);
   seedRaw(libraryDir, [
@@ -1257,7 +1338,7 @@ test('s searches GitHub topics, renders results and Esc restores Trending', asyn
   assert.ok(lastPlain(h).includes('owner/daily-1'));
 
   // s opens the tag prompt and previews the normalised slug.
-  h.stdin.emit('keypress', 's', { name: 's' });
+  h.stdin.emit('keypress', 'S', { name: 'S', shift: true });
   let plain = lastPlain(h);
   assert.ok(plain.includes('Search GitHub by tag'));
   typeText(h, '#AI');
@@ -1318,12 +1399,13 @@ test('s searches GitHub topics, renders results and Esc restores Trending', asyn
   assert.ok(plain.includes('Daily'));
   assert.ok(!plain.includes('Esc trending'));
 
-  // Searching again and then picking a period leaves topic mode and fetches weekly.
-  h.stdin.emit('keypress', 's', { name: 's' });
+  // Searching again and then leaving topic mode to pick a period fetches weekly.
+  h.stdin.emit('keypress', 'S', { name: 'S', shift: true });
   typeText(h, 'ai');
   h.stdin.emit('keypress', '', { name: 'return' });
   await flush();
   assert.ok(lastPlain(h).includes('topic #ai'));
+  h.stdin.emit('keypress', '', { name: 'escape' });
   h.stdin.emit('keypress', '2', { name: '2' });
   await flush();
   plain = lastPlain(h);
@@ -1356,7 +1438,7 @@ test('topic lazy paging fetches the next two pages in order and stops when exhau
     },
   });
   await flush();
-  h.stdin.emit('keypress', 's', { name: 's' });
+  h.stdin.emit('keypress', 'S', { name: 'S', shift: true });
   typeText(h, 'lazy');
   h.stdin.emit('keypress', '', { name: 'return' });
   await flush();
@@ -1422,7 +1504,7 @@ test('topic lazy paging stops on an exhausted first page and surfaces batch erro
   });
   await flush();
   const search = async (tag) => {
-    h.stdin.emit('keypress', 's', { name: 's' });
+    h.stdin.emit('keypress', 'S', { name: 'S', shift: true });
     typeText(h, tag);
     h.stdin.emit('keypress', '', { name: 'return' });
     await flush();
@@ -1498,7 +1580,7 @@ test('leaving a topic aborts an in-flight lazy topic batch', async (t) => {
     },
   });
   await flush();
-  h.stdin.emit('keypress', 's', { name: 's' });
+  h.stdin.emit('keypress', 'S', { name: 'S', shift: true });
   typeText(h, 'hang');
   h.stdin.emit('keypress', '', { name: 'return' });
   await flush();

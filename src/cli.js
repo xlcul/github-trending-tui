@@ -21,7 +21,8 @@ Options
 
 Tabs
   Tab / Shift+Tab   Cycle Trending -> Catalogue -> Downloads
-  D (Shift+D)       Open the downloads queue from any tab
+  Ctrl+D / Shift+D  Download a repository by GitHub URL or owner/repo
+                    (pastes clipboard text preselected)
   ?                 Open the help overlay for the current tab and every key
   q, Ctrl+C         Quit (Ctrl+C also works inside dialogs)
 
@@ -53,7 +54,7 @@ Catalogue (Downloaded & ★ Starred lists, stored in ~/Projects/github)
   r                 Reload the catalogue from disk
   Esc               Clear an active filter first, then return to Trending
 
-Downloads (queue opened with Shift+D)
+Downloads (open with Tab / click the Downloads tab)
   ↑/k, ↓/j          Move between jobs
   x / Delete        Cancel the selected queued or running job
   Enter / o         Open the folder of a finished download

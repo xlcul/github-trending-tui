@@ -542,8 +542,8 @@ test('catalogue view lists packages with tags, folders, stats and missing badges
 
   const footer = lines.at(-1);
   assert.ok(footer.includes('↑↓ move'));
-  assert.ok(footer.includes('Enter folder'));
-  assert.ok(footer.includes('u update'));
+  assert.ok(footer.includes('Enter open'));
+  assert.ok(footer.includes('u/U update'));
   assert.ok(footer.includes('1–3 of 3 · 1 missing'));
   for (const line of lines) assert.ok(visibleWidth(line) <= 100);
 });
@@ -556,7 +556,7 @@ test('empty catalogue explains where packages go and how to download one', () =>
   assert.ok(frame.includes('No downloaded repositories yet'));
   assert.ok(frame.includes('press d on a repository to download it'));
   assert.ok(frame.includes(LIBRARY));
-  assert.ok(frame.includes('Shift+D opens the downloads queue.'));
+  assert.ok(frame.includes('Ctrl+D or Shift+D downloads a repository by URL.'));
   assert.match(lines.at(-1), /q quit|Catalogue|tabs/);
 });
 
@@ -599,14 +599,14 @@ test('empty downloads view explains how to queue a download', () => {
   assert.equal(linesOf(frame).length, 30);
   assert.ok(frame.includes('Nothing in the download queue'));
   assert.ok(frame.includes('Press d on a trending repository to download it.'));
-  assert.ok(frame.includes('Shift+D reopens this tab, Tab cycles views.'));
+  assert.ok(frame.includes('Tab cycles views; Ctrl+D downloads a repository by URL.'));
 });
 
 test('an active job shows a summary in other views until a status message replaces it', () => {
   const base = viewState('trending', { selected: 2 });
   const trendingFooter = linesOf(renderApp({ state: base, width: 100, height: 30, spinnerFrame: 4, color: false })).at(-1);
   assert.ok(trendingFooter.includes('⠼ Downloading acme/one… 42%'));
-  assert.ok(trendingFooter.includes('D downloads'));
+  assert.ok(trendingFooter.includes('Tab downloads'));
   assert.ok(!trendingFooter.includes('↑↓ move'), 'active job summary replaces hints');
 
   // In the Downloads view itself the footer shows hints and counts instead.
@@ -849,7 +849,7 @@ test('help overlay lists every key for the current view and the global keys', ()
   const shared = [
     'Every tab',
     'Cycle Trending, Catalogue and Downloads',
-    'Open the Downloads queue from any tab',
+    'Download a repository by GitHub URL or owner/repo (pastes clipboard)',
     'Open or close this help',
     'Quit (Ctrl+C also works inside dialogs)',
     'Dialogs and text prompts',
@@ -1064,6 +1064,29 @@ test('filter, add and topic prompts share the text prompt layout', () => {
   const colored = renderApp({ state: addState, width: 100, height: 24, color: true });
   assert.ok(colored.includes('\x1b[1;38;2;248;81;73mUse owner/repo'), 'error message is bold red');
 
+  // Download-from-URL prompt highlights clipboard text and submits with Enter.
+  const downloadPrompt = setPrompt(viewState('trending'), {
+    type: 'add',
+    value: 'https://github.com/acme/widget',
+    error: null,
+    mode: 'download',
+    selected: true,
+  });
+  lines = linesOf(renderApp({ state: downloadPrompt, width: 100, height: 24, color: false }));
+  plain = lines.join('\n');
+  assert.ok(plain.includes('Download a repository'));
+  assert.ok(plain.includes('Enter a GitHub URL or owner/repo.'));
+  assert.ok(plain.includes('Clipboard text is preselected'));
+  assert.ok(plain.includes('> https://github.com/acme/widget'));
+  assert.ok(plain.includes('Clipboard text selected'));
+  assert.ok(lines.at(-1).includes('Enter download'));
+  assert.ok(lines.at(-1).includes('Esc cancel'));
+  const downloadColored = renderApp({ state: downloadPrompt, width: 100, height: 24, color: true });
+  assert.ok(
+    downloadColored.includes('\x1b[1;38;2;13;17;23;48;2;88;166;255mhttps://github.com/acme/widget'),
+    'clipboard text is highlighted',
+  );
+
   // Topic prompt previews the normalised slug, or shows the error.
   const topicPrompt = setPrompt(viewState('trending'), { type: 'topic', value: '#AI Agents', error: null });
   lines = linesOf(renderApp({ state: topicPrompt, width: 100, height: 24, color: false }));
@@ -1088,7 +1111,7 @@ test('filter, add and topic prompts share the text prompt layout', () => {
   assert.ok(!plain.includes('Topic: #'));
 
   // All three prompts fit the smallest terminal.
-  for (const state of [addState, topicPrompt, topicError, topicEmpty,
+  for (const state of [addState, downloadPrompt, topicPrompt, topicError, topicEmpty,
     setPrompt(catalogue, { type: 'filter', value: '#cli', original: '' })]) {
     const small = linesOf(renderApp({ state, width: MIN_WIDTH, height: MIN_HEIGHT, color: false }));
     assert.equal(small.length, MIN_HEIGHT);

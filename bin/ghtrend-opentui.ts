@@ -39,12 +39,13 @@ Key Shortcuts
   Enter             Open in Little Zen (or folder for downloaded repos)
   s                 Star / unstar repo (saves to Catalogue → ★ Starred without cloning)
   d                 Clone repo into ~/Projects/github
+  Ctrl+D / Shift+D  Download a repo by GitHub URL or owner/repo (pastes clipboard)
   / or Shift+S      Search GitHub by topic tag (1/2/3 or t switches Rising / Active / All-Time)
   1/2/3, t          Switch Daily / Weekly / Monthly (or Downloaded / ★ Starred in Catalogue)
   u / Shift+U       Update selected repo / update all downloaded repos (Catalogue)
   p / Space         Cycle split/full/list preview layout / toggle focus between list & README
   i / c / Shift+C   Cycle image mode / copy repo URL / copy git clone command
-  Tab / Shift+D     Cycle Trending, Catalogue, Downloads / jump to Downloads queue
+  Tab / Shift+Tab   Cycle Trending, Catalogue, Downloads
   ? / Esc / q       Help / close overlay / quit
 `;
 

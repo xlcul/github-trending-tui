@@ -430,7 +430,7 @@ function hintTokensFor(view, browser, { filtering = false, topicActive = false }
     { key: 'Enter', label: browser === 'zen' ? 'Little Zen' : 'open', priority: 2 },
     { key: 's', label: 'star', priority: 3 },
     { key: 'd', label: 'download', priority: 4 },
-    { key: 'D', label: 'downloads', priority: 5 },
+    { key: 'Ctrl+D', label: 'url', priority: 5 },
     { key: 'Tab', label: 'tabs', priority: 6 },
     { key: '←→', label: 'page', priority: 7 },
     { key: 't', label: topicActive ? 'sort' : 'period', priority: 8 },
@@ -469,7 +469,7 @@ function promptTokens(prompt) {
   }
   if (prompt.type === 'add') {
     return [
-      { key: 'Enter', label: 'add', priority: 1 },
+      { key: 'Enter', label: prompt.mode === 'download' ? 'download' : 'add', priority: 1 },
       { key: 'Esc', label: 'cancel', priority: 2 },
       { key: 'Ctrl+U', label: 'clear', priority: 3 },
     ];
@@ -986,7 +986,7 @@ function renderEmptyCataloguePanel({ state, width, rows, paint }) {
       { text: 'Packages are cloned into:', style: { dim: true } },
       { text: libraryDir, style: { fg: COLORS.blue } },
     ],
-    hint: 'Shift+D opens the downloads queue.',
+    hint: 'Ctrl+D or Shift+D downloads a repository by URL.',
     width,
     rows,
     paint,
@@ -1015,7 +1015,7 @@ function renderEmptyDownloadsPanel({ state, width, rows, paint }) {
       { text: 'Press d on a trending repository to download it.' },
       { text: `Packages are cloned into ${libraryDir}.`, style: { dim: true } },
     ],
-    hint: 'Shift+D reopens this tab, Tab cycles views.',
+    hint: 'Tab cycles views; Ctrl+D downloads a repository by URL.',
     width,
     rows,
     paint,
@@ -1105,11 +1105,16 @@ function renderTextPrompt({ prompt, state, width, rows, paint }) {
       infoTone = 'dim';
     }
   } else if (prompt.type === 'add') {
-    titlePlain = 'Add a repository';
-    hintText = 'Enter owner/repo or a GitHub URL (e.g. microsoft/vscode).';
+    const isDownload = prompt.mode === 'download';
+    titlePlain = isDownload ? 'Download a repository' : 'Add a repository';
+    hintText = isDownload
+      ? 'Enter a GitHub URL or owner/repo. Clipboard text is preselected; Enter downloads, Esc cancels.'
+      : 'Enter owner/repo or a GitHub URL (e.g. microsoft/vscode).';
     if (prompt.error) {
       info = prompt.error;
       infoTone = 'error';
+    } else if (prompt.selected && value) {
+      info = 'Clipboard text selected — type to replace it or press Enter to download.';
     }
   } else if (prompt.type === 'topic') {
     titlePlain = 'Search GitHub by tag';
@@ -1128,10 +1133,13 @@ function renderTextPrompt({ prompt, state, width, rows, paint }) {
   const reserved = 4 + infoLines.length;
   const hintLines = limitWrapped(hintText, textWidth, Math.max(1, rows - reserved));
   const shownValue = truncateStart(value, Math.max(1, textWidth - 3));
+  const valueStyled = prompt.selected && shownValue
+    ? paint(shownValue, { fg: COLORS.onAccent, bg: COLORS.blue, bold: true })
+    : paint(shownValue, { fg: COLORS.blue });
   const inputLine =
     paint('>', { bold: true, fg: COLORS.green }) +
     ' ' +
-    paint(shownValue, { fg: COLORS.blue }) +
+    valueStyled +
     paint('▌', { fg: COLORS.green });
   const infoStyle =
     infoTone === 'error'
@@ -1206,7 +1214,7 @@ function helpEntriesFor(view) {
   entries.push(
     { header: 'Every tab' },
     { keys: 'Tab/Shift+Tab', label: 'Cycle Trending, Catalogue and Downloads' },
-    { keys: 'D', label: 'Open the Downloads queue from any tab' },
+    { keys: 'Ctrl+D / Shift+D', label: 'Download a repository by GitHub URL or owner/repo (pastes clipboard)' },
     { keys: '?', label: 'Open or close this help' },
     { keys: 'q / Ctrl+C', label: 'Quit (Ctrl+C also works inside dialogs)' },
     { keys: 'Esc', label: 'Close help or a dialog, clear a filter, or go back a tab' },
@@ -1322,7 +1330,7 @@ function summarizeActiveJob(job, spinner, budget) {
   let text = running
     ? `${spinner} ${verb} ${job.fullName}…${job.percent != null ? ` ${job.percent}%` : ''}`
     : `${spinner} Queued: ${job.fullName}…`;
-  const suffix = '  ·  D downloads';
+  const suffix = '  ·  Tab downloads';
   if (visibleWidth(text) + visibleWidth(suffix) <= budget) text += suffix;
   return truncate(text, budget);
 }

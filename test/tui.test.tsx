@@ -1,7 +1,8 @@
 import React from 'react';
 import { describe, it, expect } from 'bun:test';
 import { testRender } from '@opentui/react/test-utils';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -357,6 +358,111 @@ describe('OpenTUI prototype', () => {
       await settle(session.renderOnce, 200);
       expect(fetchMoreCalls).toBe(1);
       expect(session.captureCharFrame()).toContain('acme/wheel-loaded');
+    } finally {
+      session.renderer.destroy();
+      rmSync(tmpLib, { recursive: true, force: true });
+    }
+  });
+
+  it('opens the URL download prompt on Ctrl+D / Shift+D with clipboard text selected', async () => {
+    const tmpLib = mkdtempSync(path.join(os.tmpdir(), 'ghtrend-tui-download-url-'));
+    let clipboard = 'https://github.com/acme/from-clipboard.git';
+    const spawnCalls: any[] = [];
+    const spawnImpl = (command: string, args: string[]) => {
+      const child: any = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.killed = false;
+      child.kill = () => {
+        child.killed = true;
+        queueMicrotask(() => child.emit('close', null, 'SIGTERM'));
+      };
+      spawnCalls.push({ command, args, child });
+      return child;
+    };
+    const finishClone = (call: any) => {
+      mkdirSync(call.args.at(-1), { recursive: true });
+      call.child.emit('close', 0, null);
+    };
+    const session = await testRender(
+      <App
+        libraryDir={tmpLib}
+        imageProtocol="off"
+        fetchImpl={async () => ({ items: SAMPLE_REPOS, fetchedAt: Date.now() })}
+        fetchReadmeImpl={async () => ({
+          content: '# Horizon',
+          source: 'github-api',
+          branch: 'main',
+          localDir: '',
+        })}
+        fetchRepoTopicsImpl={async () => []}
+        readClipboardImpl={async () => clipboard}
+        spawnImpl={spawnImpl}
+      />,
+      { width: 120, height: 30 },
+    );
+
+    try {
+      await settle(session.renderOnce, 120);
+
+      // Ctrl+D opens the modal, pre-fills the clipboard URL and highlights it.
+      session.mockInput.pressKey('d', { ctrl: true });
+      await settle(session.renderOnce, 120);
+      let frame = session.captureCharFrame();
+      expect(frame).toContain('Download repository');
+      expect(frame).toContain('from-clipboard.git');
+      expect(frame).toContain('Clipboard text selected');
+
+      // Typing replaces the selected text; Enter rejects invalid input.
+      session.mockInput.pressKey('m');
+      await settle(session.renderOnce, 80);
+      frame = session.captureCharFrame();
+      expect(frame).not.toContain('from-clipboard');
+      session.mockInput.pressEnter();
+      await settle(session.renderOnce, 80);
+      frame = session.captureCharFrame();
+      expect(frame).toContain('Use owner/repo');
+      expect(spawnCalls.length).toBe(0);
+
+      session.mockInput.pressEscape();
+      await settle(session.renderOnce, 80);
+      expect(session.captureCharFrame()).not.toContain('Download repository');
+
+      // Ctrl+D + Enter downloads a full GitHub URL from the clipboard.
+      clipboard = 'https://github.com/acme/from-clipboard.git';
+      session.mockInput.pressKey('d', { ctrl: true });
+      await settle(session.renderOnce, 120);
+      expect(session.captureCharFrame()).toContain('from-clipboard.git');
+      session.mockInput.pressEnter();
+      await settle(session.renderOnce, 80);
+      expect(spawnCalls.length).toBe(1);
+      expect(spawnCalls[0].command).toBe('git');
+      expect(spawnCalls[0].args).toEqual([
+        'clone', '--depth', '1', '--progress', '--',
+        'https://github.com/acme/from-clipboard',
+        path.join(tmpLib, 'acme', 'from-clipboard'),
+      ]);
+      finishClone(spawnCalls[0]);
+      await settle(session.renderOnce, 80);
+
+      // Shift+D works from another tab and accepts owner/repo.
+      clipboard = 'microsoft/vscode';
+      session.mockInput.pressTab();
+      await settle(session.renderOnce, 80);
+      session.mockInput.pressKey('d', { shift: true });
+      await settle(session.renderOnce, 120);
+      frame = session.captureCharFrame();
+      expect(frame).toContain('Download repository');
+      expect(frame).toContain('microsoft/vscode');
+      session.mockInput.pressEnter();
+      await settle(session.renderOnce, 80);
+      expect(spawnCalls.length).toBe(2);
+      expect(spawnCalls[1].args).toEqual([
+        'clone', '--depth', '1', '--progress', '--',
+        'https://github.com/microsoft/vscode',
+        path.join(tmpLib, 'microsoft', 'vscode'),
+      ]);
+      finishClone(spawnCalls[1]);
+      await settle(session.renderOnce, 80);
     } finally {
       session.renderer.destroy();
       rmSync(tmpLib, { recursive: true, force: true });
